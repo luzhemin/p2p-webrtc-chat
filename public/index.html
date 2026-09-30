@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <title>P2P WebRTC 聊天室</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+  <!-- 加入界面 -->
+  <section id="lobby" class="screen">
+    <div class="lobby-card">
+      <h1>💬 P2P 聊天室</h1>
+      <p class="sub">视频 + 文字聊天 + 屏幕分享<br>数据点对点直连，不经服务器中转</p>
+      <label>房间 ID
+        <input id="room-input" placeholder="例如: room-123" autocomplete="off" maxlength="64">
+      </label>
+      <label>你的昵称
+        <input id="name-input" placeholder="例如: 小明" autocomplete="off" maxlength="32">
+      </label>
+      <button id="join-btn" class="primary" type="button">进入房间</button>
+      <p id="lobby-error" class="error"></p>
+      <p class="hint">输入相同房间 ID 的用户会进入同一个房间</p>
+    </div>
+  </section>
+
+  <!-- 房间界面 -->
+  <section id="room" class="screen hidden">
+    <header>
+      <div class="room-info">
+        <span class="room-badge">🏠 <span id="room-label"></span></span>
+        <span id="online-count" class="muted"></span>
+      </div>
+      <div class="controls">
+        <button id="mic-btn" type="button" title="麦克风开/关">🎙️</button>
+        <button id="cam-btn" type="button" title="摄像头开/关">📷</button>
+        <button id="share-btn" type="button" title="屏幕分享">🖥️</button>
+        <button id="settings-btn" type="button" title="设备设置">⚙️</button>
+        <button id="media-retry-btn" type="button" title="重新获取摄像头/麦克风" class="hidden">🔄 媒体</button>
+        <button id="chat-toggle-btn" type="button" title="聊天" class="mobile-only">💬</button>
+        <button id="leave-btn" type="button" class="danger">离开</button>
+      </div>
+    </header>
+
+    <main>
+      <div id="video-grid"></div>
+
+      <aside id="chat-panel">
+        <div class="chat-head">
+          <span>聊天</span>
+          <button id="chat-close-btn" type="button" class="icon-btn mobile-only">✕</button>
+        </div>
+        <div id="messages"></div>
+        <div id="typing-bar" class="hidden"></div>
+        <form id="chat-form">
+          <input id="chat-input" placeholder="输入消息…" autocomplete="off" maxlength="2000">
+          <button class="primary send-btn" type="submit">发送</button>
+        </form>
+      </aside>
+    </main>
+
+    <!-- 设备设置弹窗 -->
+    <div id="settings-panel" class="hidden">
+      <div class="settings-card">
+        <div class="settings-head">
+          <span>设备设置</span>
+          <button id="settings-close" type="button" class="icon-btn">✕</button>
+        </div>
+        <label>摄像头
+          <select id="camera-select"></select>
+        </label>
+        <label>麦克风
+          <select id="mic-select"></select>
+        </label>
+        <label id="speaker-row" class="hidden">扬声器
+          <select id="speaker-select"></select>
+        </label>
+        <p id="settings-error" class="error"></p>
+      </div>
+    </div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

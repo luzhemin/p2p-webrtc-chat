@@ -1,0 +1,943 @@
+'use strict';
+
+/* ================= 常量与全局状态 ================= */
+
+// 仅用公共 STUN 做 NAT 穿透；如需穿越对称型 NAT，可在此添加 TURN 服务器
+// 例如 { urls: 'turn:your.turn.server:3478', username: 'x', credential: 'y' }
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ],
+};
+
+const TYPING_INTERVAL = 1500; // 输入状态通知节流
+const TYPING_SHOW_MS = 2500;  // 输入状态显示时长
+
+const state = {
+  ws: null,            // 信令 WebSocket（仅用于建立 P2P 连接，不传聊天内容）
+  myId: null,
+  myName: '',
+  room: '',
+  localStream: null,   // 本地摄像头/麦克风媒体流
+  localVideo: null,    // 本地预览 <video> 元素
+  peers: new Map(),    // peerId -> PeerEntry；网状拓扑：与房间内每个成员各建一条 P2P 连接
+  screenTrack: null,   // 屏幕分享轨道
+  isScreenSharing: false,
+  settings: { cameraId: '', micId: '', speakerId: '' }, // 设备选择（localStorage 持久化）
+  deviceInfos: { cameras: [], mics: [], speakers: [] },
+  lastTypingSent: 0,
+  joined: false,
+};
+
+const seenIds = new Set(); // 收到的聊天消息 ID，去重（通道冗余时防重复显示）
+
+/* ================= DOM 引用 ================= */
+
+const $ = (id) => document.getElementById(id);
+
+const lobbyEl      = $('lobby');
+const roomEl       = $('room');
+const roomInput    = $('room-input');
+const nameInput    = $('name-input');
+const joinBtn      = $('join-btn');
+const lobbyError   = $('lobby-error');
+const roomLabel    = $('room-label');
+const onlineCount  = $('online-count');
+const videoGrid    = $('video-grid');
+const chatPanel    = $('chat-panel');
+const chatCloseBtn = $('chat-close-btn');
+const messagesEl   = $('messages');
+const typingBar    = $('typing-bar');
+const chatForm     = $('chat-form');
+const chatInput    = $('chat-input');
+const micBtn       = $('mic-btn');
+const camBtn       = $('cam-btn');
+const shareBtn     = $('share-btn');
+const settingsBtn  = $('settings-btn');
+const chatToggleBtn = $('chat-toggle-btn');
+const leaveBtn     = $('leave-btn');
+const settingsPanel = $('settings-panel');
+const settingsClose = $('settings-close');
+const cameraSelect = $('camera-select');
+const micSelect    = $('mic-select');
+const speakerSelect = $('speaker-select');
+const speakerRow   = $('speaker-row');
+const settingsError = $('settings-error');
+const mediaRetryBtn = $('media-retry-btn');
+
+/* ================= 工具函数 ================= */
+
+function makeId() {
+  return (crypto.randomUUID && crypto.randomUUID()) ||
+    String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function loadSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('chat-settings') || '{}');
+    if (typeof saved === 'object' && saved) {
+      state.settings = { ...state.settings, ...saved };
+    }
+  } catch { /* 忽略 */ }
+}
+
+function saveSettings() {
+  try { localStorage.setItem('chat-settings', JSON.stringify(state.settings)); } catch { /* 忽略 */ }
+}
+
+/* ================= 加入 / 离开 ================= */
+
+async function joinRoom() {
+  if (state.joined) return;
+  const roomId = roomInput.value.trim();
+  const name = nameInput.value.trim() || '匿名';
+  lobbyError.textContent = '';
+
+  if (!roomId) { lobbyError.textContent = '请输入房间 ID'; roomInput.focus(); return; }
+
+  joinBtn.disabled = true;
+  joinBtn.textContent = '连接中…';
+
+  try {
+    // 先获取媒体（失败不阻塞进入，可稍后重试或纯文字聊天）
+    await acquireMedia();
+    await connectSignaling(roomId, name);
+  } catch (err) {
+    lobbyError.textContent = '无法连接服务器：' + err.message;
+    joinBtn.disabled = false;
+    joinBtn.textContent = '进入房间';
+    return;
+  }
+
+  state.joined = true;
+  state.room = roomId;
+  state.myName = name;
+  roomLabel.textContent = roomId;
+  updateOnlineCount();
+
+  lobbyEl.classList.add('hidden');
+  roomEl.classList.remove('hidden');
+  resetRoomUI();
+
+  addLocalTile();
+  if (!state.localStream) {
+    addSystemMessage('⚠️ 未能获取摄像头/麦克风，当前为纯文字模式（点工具栏「⚙️ 设备设置」或「🔄」重试）');
+    mediaRetryBtnShow();
+  }
+  history.replaceState(null, '', '#' + encodeURIComponent(roomId));
+  chatInput.focus();
+}
+
+function leaveRoom() {
+  try {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: 'leave' }));
+    }
+  } catch { /* 忽略 */ }
+  cleanup();
+}
+
+function cleanup() {
+  state.joined = false;
+  for (const peerId of [...state.peers.keys()]) removePeer(peerId);
+
+  if (state.screenTrack) { try { state.screenTrack.stop(); } catch { /* 忽略 */ } }
+  state.screenTrack = null;
+  state.isScreenSharing = false;
+
+  if (state.localStream) {
+    for (const t of state.localStream.getTracks()) { try { t.stop(); } catch { /* 忽略 */ } }
+    state.localStream = null;
+  }
+
+  try { if (state.ws) state.ws.close(); } catch { /* 忽略 */ }
+  state.ws = null;
+  state.myId = null;
+  state.room = '';
+
+  videoGrid.innerHTML = '';
+  messagesEl.innerHTML = '';
+  typingPeers.clear();
+  seenIds.clear();
+  state.localVideo = null;
+
+  roomEl.classList.add('hidden');
+  lobbyEl.classList.remove('hidden');
+  resetRoomUI();
+  joinBtn.disabled = false;
+  joinBtn.textContent = '进入房间';
+  history.replaceState(null, '', location.pathname);
+}
+
+function resetRoomUI() {
+  micBtn.textContent = '🎙️';
+  micBtn.classList.remove('off');
+  micBtn.disabled = false;
+  camBtn.textContent = '📷';
+  camBtn.classList.remove('off');
+  camBtn.disabled = false;
+  shareBtn.textContent = '🖥️';
+  shareBtn.classList.remove('active');
+  shareBtn.title = '屏幕分享';
+  mediaRetryBtnHide();
+  chatPanel.classList.remove('open');
+  typingBar.classList.add('hidden');
+  closeSettings();
+}
+
+function onSignalingLost() {
+  if (!state.joined) return;
+  addSystemMessage('❌ 与信令服务器的连接已断开，正在退出房间…');
+  setTimeout(() => { if (state.joined) cleanup(); }, 1500);
+}
+
+/* ================= 信令 ================= */
+
+function connectSignaling(roomId, name) {
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    state.ws = ws;
+    let settled = false;
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'join', room: roomId, name }));
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === 'joined' && !settled) {
+        settled = true;
+        state.myId = msg.peerId;
+        // 网状建连：主动向房间内每个已有成员发起 P2P 连接
+        for (const p of msg.peers) createPeer(p.peerId, p.name, true);
+        resolve();
+      } else {
+        handleServerMessage(msg);
+      }
+    };
+
+    ws.onerror = () => { if (!settled) reject(new Error('WebSocket 连接失败')); };
+    ws.onclose = () => {
+      if (!settled) reject(new Error('连接已关闭'));
+      else onSignalingLost();
+    };
+  });
+}
+
+function handleServerMessage(msg) {
+  switch (msg.type) {
+    case 'peer-joined':
+      createPeer(msg.peerId, msg.name, false);
+      addSystemMessage(`👋 ${msg.name} 加入了房间`);
+      updateOnlineCount();
+      break;
+    case 'peer-left': {
+      const peer = state.peers.get(msg.peerId);
+      if (peer) {
+        const name = peer.name;
+        removePeer(msg.peerId);
+        addSystemMessage(`🚪 ${name} 离开了房间`);
+      }
+      break;
+    }
+    case 'signal':
+      handleSignal(msg.from, msg.data).catch((err) => console.error('处理信令失败:', err));
+      break;
+    case 'error':
+      addSystemMessage('⚠️ ' + (msg.message || '服务器错误'));
+      break;
+    default:
+      break;
+  }
+}
+
+function sendSignal(to, data) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ type: 'signal', to, data }));
+  }
+}
+
+/* ================= P2P 连接（完美协商） ================= */
+
+/**
+ * 创建与远端成员的 P2P 连接。
+ * 使用完美协商（Perfect Negotiation）模式：
+ * 以 peerId 固定划分 polite / impolite 角色，自动处理双方同时发起协商的冲突。
+ * @param {string} remoteId  对方 peerId
+ * @param {string} remoteName 对方昵称
+ * @param {boolean} initiator 是否由本端创建聊天数据通道（新人加入方为 true）
+ */
+function createPeer(remoteId, remoteName, initiator) {
+  if (state.peers.has(remoteId)) return state.peers.get(remoteId);
+
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const peer = {
+    pc,
+    name: remoteName,
+    polite: state.myId < remoteId,
+    makingOffer: false,
+    ignoreOffer: false,
+    channels: [],              // 与该成员之间的聊天数据通道（可能有冗余）
+    stream: new MediaStream(), // 该成员的远端媒体流
+    tile: null,
+  };
+  state.peers.set(remoteId, peer);
+
+  // 加入本地媒体轨道（开/关设备用 enabled，无需重新协商）
+  if (state.localStream) {
+    for (const track of state.localStream.getTracks()) {
+      try { pc.addTrack(track, state.localStream); } catch { /* 忽略 */ }
+    }
+  }
+
+  // 需要重新协商时（如新增轨道），自动生成并发送描述
+  pc.onnegotiationneeded = async () => {
+    try {
+      peer.makingOffer = true;
+      await pc.setLocalDescription();
+      sendSignal(remoteId, { description: pc.localDescription.toJSON() });
+    } catch (err) {
+      console.error('协商失败:', err);
+    } finally {
+      peer.makingOffer = false;
+    }
+  };
+
+  // ICE 候选通过信令通道转发给对方
+  pc.onicecandidate = ({ candidate }) => {
+    if (candidate) sendSignal(remoteId, { candidate: candidate.toJSON() });
+  };
+
+  // 收到远端媒体 → 挂到对应画面
+  pc.ontrack = ({ track }) => {
+    if (!peer.stream.getTracks().includes(track)) {
+      peer.stream.addTrack(track);
+    }
+    attachRemoteTile(peer);
+  };
+
+  pc.onconnectionstatechange = () => {
+    updateTileStatus(peer);
+    if (pc.connectionState === 'connected' && state.isScreenSharing && state.screenTrack) {
+      // 屏幕分享期间新加入的成员，补发屏幕轨道
+      const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+      if (sender) sender.replaceTrack(state.screenTrack).catch(() => { /* 忽略 */ });
+    }
+    if (pc.connectionState === 'failed') {
+      try { pc.restartIce(); } catch { /* 忽略 */ }
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    if (pc.iceConnectionState === 'failed') {
+      try { pc.restartIce(); } catch { /* 忽略 */ }
+    }
+  };
+
+  // 聊天数据通道（P2P 文字消息走这里，不经过服务器）
+  if (initiator) {
+    wireChannel(peer, pc.createDataChannel('chat', { ordered: true }));
+  }
+  pc.ondatachannel = ({ channel }) => wireChannel(peer, channel);
+
+  createRemoteTile(peer);
+  return peer;
+}
+
+async function handleSignal(from, data) {
+  const peer = state.peers.get(from);
+  if (!peer || !data) return;
+  const { pc } = peer;
+
+  if (data.description) {
+    const desc = data.description;
+    // 双方同时发 offer 时的冲突（glare）处理
+    const offerCollision =
+      desc.type === 'offer' && (peer.makingOffer || pc.signalingState !== 'stable');
+
+    peer.ignoreOffer = !peer.polite && offerCollision;
+    if (peer.ignoreOffer) return; // impolite 一方坚持自己的 offer
+
+    if (offerCollision) {
+      // polite 一方回滚，接受对方的 offer
+      try { await pc.setLocalDescription({ type: 'rollback' }); }
+      catch { /* 现代浏览器 setRemoteDescription 会隐式回滚 */ }
+    }
+
+    await pc.setRemoteDescription(desc);
+
+    if (desc.type === 'offer') {
+      await pc.setLocalDescription();
+      sendSignal(from, { description: pc.localDescription.toJSON() });
+    }
+    return;
+  }
+
+  if (data.candidate) {
+    try {
+      await pc.addIceCandidate(data.candidate);
+    } catch (err) {
+      if (!peer.ignoreOffer) console.warn('addIceCandidate 失败:', err);
+    }
+  }
+}
+
+function removePeer(peerId) {
+  const peer = state.peers.get(peerId);
+  if (!peer) return;
+  try { peer.pc.close(); } catch { /* 忽略 */ }
+  if (peer.tile) peer.tile.remove();
+  for (const ch of peer.channels) { try { ch.close(); } catch { /* 忽略 */ } }
+  typingPeers.delete(peerId);
+  state.peers.delete(peerId);
+  renderTyping();
+  updateOnlineCount();
+}
+
+/* ================= 聊天（DataChannel，P2P 不经服务器） ================= */
+
+function wireChannel(peer, channel) {
+  peer.channels.push(channel);
+
+  channel.onopen = () => updateTileStatus(peer);
+  channel.onclose = () => {
+    peer.channels = peer.channels.filter((c) => c !== channel);
+    updateTileStatus(peer);
+  };
+  channel.onmessage = ({ data }) => {
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+
+    if (msg.kind === 'chat') {
+      if (!msg.id || seenIds.has(msg.id)) return; // 去重
+      rememberId(msg.id);
+      addChatMessage(msg, false);
+      typingPeers.delete(msg.from);
+      renderTyping();
+    } else if (msg.kind === 'typing') {
+      showTyping(msg.from);
+    }
+  };
+}
+
+function rememberId(id) {
+  seenIds.add(id);
+  if (seenIds.size > 500) seenIds.clear(); // 简单防无限增长
+}
+
+function sendChatMessage(text) {
+  const msg = {
+    kind: 'chat',
+    id: makeId(),
+    from: state.myId,
+    name: state.myName,
+    text,
+    ts: Date.now(),
+  };
+  rememberId(msg.id);
+  addChatMessage(msg, true); // 本地立即回显
+  broadcastData(msg);
+}
+
+/** 通过所有已打开的 P2P 数据通道广播（不经过服务器） */
+function broadcastData(data) {
+  let open = 0;
+  for (const peer of state.peers.values()) {
+    for (const ch of peer.channels) {
+      if (ch.readyState === 'open') {
+        try { ch.send(JSON.stringify(data)); open++; } catch { /* 忽略单个通道错误 */ }
+      }
+    }
+  }
+  if (open === 0 && state.peers.size > 0) {
+    addSystemMessage('⚠️ P2P 通道尚未建立，消息未能发送');
+  }
+}
+
+/* ================= 输入状态提示 ================= */
+
+const typingPeers = new Map(); // peerId -> timeout
+
+chatInput.addEventListener('input', () => {
+  const now = Date.now();
+  if (!chatInput.value.trim() || now - state.lastTypingSent < TYPING_INTERVAL) return;
+  state.lastTypingSent = now;
+  broadcastData({ kind: 'typing', from: state.myId, name: state.myName });
+});
+
+function showTyping(peerId) {
+  if (!state.peers.has(peerId)) return;
+  clearTypingTimer(peerId);
+  typingPeers.set(peerId, setTimeout(() => {
+    typingPeers.delete(peerId);
+    renderTyping();
+  }, TYPING_SHOW_MS));
+  renderTyping();
+}
+
+function clearTypingTimer(peerId) {
+  const t = typingPeers.get(peerId);
+  if (t) { clearTimeout(t); typingPeers.delete(peerId); }
+}
+
+function renderTyping() {
+  const names = [...typingPeers.keys()]
+    .map((id) => state.peers.get(id) && state.peers.get(id).name)
+    .filter(Boolean);
+  if (names.length === 0) {
+    typingBar.classList.add('hidden');
+  } else {
+    typingBar.textContent = names.join('、') + ' 正在输入…';
+    typingBar.classList.remove('hidden');
+  }
+}
+
+/* ================= 消息显示 ================= */
+
+function addChatMessage(msg, self) {
+  const div = document.createElement('div');
+  div.className = 'msg' + (self ? ' self' : '');
+  const time = new Date(msg.ts || Date.now())
+    .toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  const meta = document.createElement('div');
+  meta.className = 'msg-meta';
+  meta.textContent = self ? `我 · ${time}` : `${msg.name || '匿名'} · ${time}`;
+  const body = document.createElement('div');
+  body.className = 'msg-body';
+  body.textContent = msg.text || '';
+  div.append(meta, body);
+  messagesEl.append(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function addSystemMessage(text) {
+  const div = document.createElement('div');
+  div.className = 'msg system';
+  div.textContent = text;
+  messagesEl.append(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+/* ================= 视频画面 ================= */
+
+function addLocalTile() {
+  const tile = document.createElement('div');
+  tile.className = 'tile local';
+
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.muted = true;   // 本地预览静音，避免回声
+  video.playsInline = true;
+  video.setAttribute('playsinline', ''); // Safari / iOS
+  if (state.localStream) video.srcObject = state.localStream;
+
+  const info = document.createElement('div');
+  info.className = 'tile-info';
+  const name = document.createElement('span');
+  name.className = 'tile-name';
+  name.textContent = `${state.myName}（我）`;
+  info.append(name);
+
+  tile.append(video, info);
+  videoGrid.prepend(tile);
+  state.localVideo = video;
+}
+
+function createRemoteTile(peer) {
+  const tile = document.createElement('div');
+  tile.className = 'tile';
+
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.playsInline = true;
+  video.setAttribute('playsinline', ''); // Safari / iOS
+
+  const status = document.createElement('span');
+  status.className = 'status connecting';
+
+  const info = document.createElement('div');
+  info.className = 'tile-info';
+  const name = document.createElement('span');
+  name.className = 'tile-name';
+  name.textContent = peer.name;
+  info.append(status, name);
+
+  tile.append(video, info);
+  videoGrid.append(tile);
+
+  peer.tile = tile;
+  updateTileStatus(peer);
+}
+
+function attachRemoteTile(peer) {
+  if (!peer.tile) createRemoteTile(peer);
+  const video = peer.tile.querySelector('video');
+  if (video.srcObject !== peer.stream) video.srcObject = peer.stream;
+  // 自动播放可能被浏览器拦截（尤其 iOS Safari），失败时忽略，用户点击页面后恢复
+  video.play().catch(() => { /* 忽略 */ });
+}
+
+const STATE_CLASS = {
+  connected: 'connected',
+  completed: 'connected',
+  connecting: 'connecting',
+  new: 'connecting',
+  checking: 'connecting',
+  disconnected: 'disconnected',
+  failed: 'failed',
+  closed: 'failed',
+};
+
+function updateTileStatus(peer) {
+  if (!peer.tile) return;
+  const status = peer.tile.querySelector('.status');
+  if (!status) return;
+  const cs = peer.pc.connectionState;
+  const cls = STATE_CLASS[cs] || 'connecting';
+  status.className = 'status ' + cls;
+  status.title = `连接状态: ${cs} / ICE: ${peer.pc.iceConnectionState}`;
+}
+
+function updateOnlineCount() {
+  onlineCount.textContent = `👥 ${1 + state.peers.size} 人在线`;
+}
+
+/* ================= 媒体：获取 / 开关 / 切换 ================= */
+
+/** 获取摄像头+麦克风（优先使用记忆的设备，失败退回默认设备） */
+async function acquireMedia() {
+  if (state.localStream) return true;
+  const { cameraId, micId } = state.settings;
+  try {
+    state.localStream = await navigator.mediaDevices.getUserMedia({
+      video: cameraId ? { deviceId: { exact: cameraId } } : true,
+      audio: micId ? { deviceId: { exact: micId } } : true,
+    });
+    return true;
+  } catch { /* 退回默认设备 */ }
+  try {
+    state.localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    return true;
+  } catch { /* 放弃 */ }
+  return false;
+}
+
+function toggleTrack(kind, btn, onIcon, offIcon) {
+  if (!state.localStream) return;
+  const track = state.localStream.getTracks().find((t) => t.kind === kind);
+  if (!track) {
+    addSystemMessage(kind === 'audio' ? '⚠️ 没有麦克风设备' : '⚠️ 没有摄像头设备');
+    return;
+  }
+  track.enabled = !track.enabled;
+  btn.textContent = track.enabled ? onIcon : offIcon;
+  btn.classList.toggle('off', !track.enabled);
+  if (kind === 'video' && state.localVideo) {
+    state.localVideo.classList.toggle('cam-off', !track.enabled);
+  }
+}
+
+/** 把视频轨道替换进所有 P2P 连接（切换摄像头 / 屏幕分享共用） */
+async function replaceVideoTrack(newTrack) {
+  const jobs = [];
+  for (const peer of state.peers.values()) {
+    const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+    if (sender) {
+      // 同类轨道替换，无需重新协商
+      jobs.push(sender.replaceTrack(newTrack).catch((err) => console.warn('replaceTrack 失败:', err)));
+    } else {
+      // 没有视频发送器（如纯文字模式），新增轨道触发自动协商
+      try { peer.pc.addTrack(newTrack, state.localStream || new MediaStream()); } catch { /* 忽略 */ }
+    }
+  }
+  await Promise.all(jobs);
+}
+
+async function switchCamera(deviceId) {
+  if (!deviceId || state.isScreenSharing) return;
+  state.settings.cameraId = deviceId;
+  saveSettings();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: { exact: deviceId } },
+      audio: false,
+    });
+    const newTrack = stream.getVideoTracks()[0];
+    const oldTrack = state.localStream && state.localStream.getVideoTracks()[0];
+    if (oldTrack) newTrack.enabled = oldTrack.enabled; // 保持开/关状态
+    await replaceVideoTrack(newTrack);
+    if (oldTrack) {
+      oldTrack.stop();
+      try { state.localStream.removeTrack(oldTrack); } catch { /* 忽略 */ }
+    }
+    if (state.localStream) state.localStream.addTrack(newTrack);
+    if (state.localVideo) state.localVideo.srcObject = state.localStream;
+    addSystemMessage('✅ 已切换摄像头');
+  } catch (err) {
+    addSystemMessage('⚠️ 切换摄像头失败: ' + err.message);
+  }
+  renderDeviceOptions();
+}
+
+async function switchMic(deviceId) {
+  if (!deviceId) return;
+  state.settings.micId = deviceId;
+  saveSettings();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: { exact: deviceId } },
+      video: false,
+    });
+    const newTrack = stream.getAudioTracks()[0];
+    const oldTrack = state.localStream && state.localStream.getAudioTracks()[0];
+    if (oldTrack) newTrack.enabled = oldTrack.enabled; // 保持静音状态
+    for (const peer of state.peers.values()) {
+      const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+      if (sender) {
+        await sender.replaceTrack(newTrack).catch((err) => console.warn('replaceTrack 失败:', err));
+      } else {
+        try { peer.pc.addTrack(newTrack, state.localStream || new MediaStream()); } catch { /* 忽略 */ }
+      }
+    }
+    if (oldTrack) {
+      oldTrack.stop();
+      try { state.localStream.removeTrack(oldTrack); } catch { /* 忽略 */ }
+    }
+    if (state.localStream) state.localStream.addTrack(newTrack);
+    addSystemMessage('✅ 已切换麦克风');
+  } catch (err) {
+    addSystemMessage('⚠️ 切换麦克风失败: ' + err.message);
+  }
+  renderDeviceOptions();
+}
+
+async function switchSpeaker(deviceId) {
+  if (!deviceId) return;
+  state.settings.speakerId = deviceId;
+  saveSettings();
+  if (!('setSinkId' in HTMLMediaElement.prototype)) return;
+  for (const peer of state.peers.values()) {
+    const v = peer.tile && peer.tile.querySelector('video');
+    if (v) {
+      try { await v.setSinkId(deviceId); } catch (err) { console.warn('setSinkId 失败:', err); }
+    }
+  }
+}
+
+/* ================= 屏幕分享 ================= */
+
+async function startScreenShare() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    addSystemMessage('⚠️ 当前浏览器不支持屏幕分享');
+    return;
+  }
+  try {
+    const screen = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30, max: 30 } },
+      audio: false,
+    });
+    const track = screen.getVideoTracks()[0];
+    state.screenTrack = track;
+    state.isScreenSharing = true;
+    track.onended = () => stopScreenShare(); // 浏览器自带「停止分享」按钮
+    await replaceVideoTrack(track);
+
+    // 本地预览切换为屏幕内容（取消镜像）
+    if (state.localVideo) {
+      state.localVideo.srcObject = screen;
+      state.localVideo.classList.add('no-mirror');
+    }
+    shareBtn.classList.add('active');
+    shareBtn.textContent = '🛑';
+    shareBtn.title = '停止屏幕分享';
+    addSystemMessage('🖥️ 你正在分享屏幕（点击 🛑 或浏览器「停止分享」结束）');
+  } catch (err) {
+    if (err && err.name !== 'NotAllowedError') {
+      addSystemMessage('⚠️ 屏幕分享失败: ' + err.message);
+    }
+  }
+  renderDeviceOptions();
+}
+
+async function stopScreenShare() {
+  if (!state.isScreenSharing) return;
+  state.isScreenSharing = false;
+
+  if (state.screenTrack) {
+    try { state.screenTrack.stop(); } catch { /* 忽略 */ }
+    state.screenTrack = null;
+  }
+
+  // 恢复摄像头画面；若没有摄像头，则把屏幕轨从各连接移除
+  const camTrack = state.localStream && state.localStream.getVideoTracks()[0];
+  if (camTrack) {
+    await replaceVideoTrack(camTrack);
+  } else {
+    for (const peer of state.peers.values()) {
+      const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+      if (sender) { try { peer.pc.removeTrack(sender); } catch { /* 忽略 */ } }
+    }
+  }
+
+  if (state.localVideo) {
+    state.localVideo.srcObject = state.localStream || null;
+    state.localVideo.classList.remove('no-mirror');
+  }
+  shareBtn.classList.remove('active');
+  shareBtn.textContent = '🖥️';
+  shareBtn.title = '屏幕分享';
+  addSystemMessage('屏幕分享已结束');
+  renderDeviceOptions();
+}
+
+/* ================= 设备列表与设置弹窗 ================= */
+
+async function refreshDevices() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    state.deviceInfos = {
+      cameras: devices.filter((d) => d.kind === 'videoinput'),
+      mics: devices.filter((d) => d.kind === 'audioinput'),
+      speakers: devices.filter((d) => d.kind === 'audiooutput'),
+    };
+    renderDeviceOptions();
+  } catch (err) {
+    settingsError.textContent = '无法获取设备列表: ' + err.message;
+  }
+}
+
+function fillSelect(select, devices, currentId, defaultLabel) {
+  const prev = select.value;
+  select.innerHTML = '';
+  let i = 1;
+  for (const d of devices) {
+    const opt = document.createElement('option');
+    opt.value = d.deviceId;
+    opt.textContent = d.label || `${defaultLabel} ${i++}`;
+    select.append(opt);
+  }
+  const target = currentId || prev;
+  if (target && [...select.options].some((o) => o.value === target)) {
+    select.value = target;
+  }
+}
+
+function renderDeviceOptions() {
+  fillSelect(cameraSelect, state.deviceInfos.cameras, state.settings.cameraId, '摄像头');
+  fillSelect(micSelect, state.deviceInfos.mics, state.settings.micId, '麦克风');
+  // 扬声器选择仅在支持 setSinkId 的浏览器显示（Chrome 支持，Safari 暂不支持）
+  if ('setSinkId' in HTMLMediaElement.prototype) {
+    speakerRow.classList.remove('hidden');
+    fillSelect(speakerSelect, state.deviceInfos.speakers, state.settings.speakerId, '扬声器');
+  } else {
+    speakerRow.classList.add('hidden');
+  }
+  // 屏幕分享期间禁止切换/关闭摄像头
+  cameraSelect.disabled = state.isScreenSharing;
+  camBtn.disabled = state.isScreenSharing;
+}
+
+function mediaRetryBtnShow() {
+  if (mediaRetryBtn) mediaRetryBtn.classList.remove('hidden');
+}
+
+function mediaRetryBtnHide() {
+  if (mediaRetryBtn) mediaRetryBtn.classList.add('hidden');
+}
+
+function openSettings() {
+  settingsPanel.classList.remove('hidden');
+  settingsError.textContent = '';
+  refreshDevices();
+}
+
+function closeSettings() {
+  settingsPanel.classList.add('hidden');
+}
+
+/* ================= 媒体重试按钮 ================= */
+
+if (mediaRetryBtn) {
+  mediaRetryBtn.addEventListener('click', async () => {
+    if (state.localStream) return;
+    mediaRetryBtn.disabled = true;
+    try {
+      const ok = await acquireMedia();
+      if (ok) {
+        // 把轨道加入所有已有的 P2P 连接（触发自动重新协商）
+        for (const peer of state.peers.values()) {
+          for (const track of state.localStream.getTracks()) {
+            try { peer.pc.addTrack(track, state.localStream); } catch { /* 忽略 */ }
+          }
+        }
+        if (state.localVideo) state.localVideo.srcObject = state.localStream;
+        addSystemMessage('✅ 摄像头/麦克风已开启');
+        mediaRetryBtn.classList.add('hidden');
+      } else {
+        addSystemMessage('⚠️ 仍无法获取摄像头/麦克风，请检查系统权限');
+      }
+    } finally {
+      mediaRetryBtn.disabled = false;
+    }
+  });
+}
+
+/* ================= 事件绑定 ================= */
+
+joinBtn.addEventListener('click', joinRoom);
+roomInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinRoom(); });
+nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinRoom(); });
+
+chatForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = chatInput.value.trim();
+  if (!text) return;
+  chatInput.value = '';
+  sendChatMessage(text);
+});
+
+micBtn.addEventListener('click', () => toggleTrack('audio', micBtn, '🎙️', '🔇'));
+camBtn.addEventListener('click', () => toggleTrack('video', camBtn, '📷', '🚫'));
+
+shareBtn.addEventListener('click', () => {
+  if (state.isScreenSharing) stopScreenShare();
+  else startScreenShare();
+});
+
+settingsBtn.addEventListener('click', openSettings);
+settingsClose.addEventListener('click', closeSettings);
+settingsPanel.addEventListener('click', (e) => {
+  if (e.target === settingsPanel) closeSettings(); // 点击遮罩关闭
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeSettings();
+});
+
+cameraSelect.addEventListener('change', () => switchCamera(cameraSelect.value));
+micSelect.addEventListener('change', () => switchMic(micSelect.value));
+speakerSelect.addEventListener('change', () => switchSpeaker(speakerSelect.value));
+
+chatToggleBtn.addEventListener('click', () => chatPanel.classList.toggle('open'));
+chatCloseBtn.addEventListener('click', () => chatPanel.classList.remove('open'));
+
+leaveBtn.addEventListener('click', leaveRoom);
+
+// 设备热插拔时刷新列表
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', () => {
+    if (state.joined) refreshDevices();
+  });
+}
+
+/* ================= 初始化 ================= */
+
+// 从 URL hash 预填房间 ID（支持分享链接 #房间ID）
+const hashRoom = decodeURIComponent(location.hash.slice(1) || '');
+if (hashRoom) roomInput.value = hashRoom;
+
+loadSettings();

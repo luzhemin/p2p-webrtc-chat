@@ -1,0 +1,21 @@
+{
+  "name": "chat",
+  "version": "1.0.0",
+  "description": "P2P WebRTC chat room - video and text messages over P2P, signaling only via server",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "daemon": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/daemon.ps1",
+    "daemon:node": "node scripts/daemon.js",
+    "daemon:sh": "bash daemon.sh",
+    "gen-cert": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gen-cert.ps1",
+    "gen-cert:sh": "bash scripts/gen-cert.sh"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
