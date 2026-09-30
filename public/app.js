@@ -126,7 +126,11 @@ async function joinRoom() {
     addSystemMessage('⚠️ 未能获取摄像头/麦克风，当前为纯文字模式（点工具栏「⚙️ 设备设置」或「🔄」重试）');
     mediaRetryBtnShow();
   }
-  history.replaceState(null, '', '#' + encodeURIComponent(roomId));
+  // 房间 + 昵称写入链接，方便保存为书签
+  const params = new URLSearchParams();
+  params.set('room', roomId);
+  params.set('name', name);
+  history.replaceState(null, '', '#' + params.toString());
   chatInput.focus();
 }
 
@@ -936,8 +940,14 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 
 /* ================= 初始化 ================= */
 
-// 从 URL hash 预填房间 ID（支持分享链接 #房间ID）
-const hashRoom = decodeURIComponent(location.hash.slice(1) || '');
-if (hashRoom) roomInput.value = hashRoom;
-
+// 先载入设备偏好（localStorage），再处理链接自动进入
+// （确保自动加入时 getUserMedia 就能用到已保存的设备）
 loadSettings();
+
+// 从链接解析 #room=xxx&name=yyy：同时含房间与昵称时自动进入聊天室（书签直达）
+const hashParams = new URLSearchParams(location.hash.slice(1));
+if (hashParams.get('room')) roomInput.value = hashParams.get('room');
+if (hashParams.get('name')) nameInput.value = hashParams.get('name');
+if (hashParams.get('room') && hashParams.get('name')) {
+  joinRoom();
+}

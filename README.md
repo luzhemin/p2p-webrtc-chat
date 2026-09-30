@@ -5,13 +5,17 @@
 ## 功能
 
 - ✅ 输入相同「房间 ID」进入同一房间
+- ✅ **链接书签**：房间与昵称自动写入链接（`#room=xxx&name=yyy`），保存为书签后再次打开**自动进入聊天室**
+- ✅ **设备记忆**：摄像头/麦克风/扬声器选择保存在浏览器 localStorage，下次聊天自动使用
 - ✅ 视频聊天（摄像头 + 麦克风）
 - ✅ 文字聊天（走 WebRTC DataChannel，纯 P2P，不经服务器）
 - ✅ 屏幕分享（可随时开始/停止，结束后自动恢复摄像头）
-- ✅ 摄像头/麦克风/扬声器设备选择（设置记忆在本地），麦克风静音、摄像头开关
+- ✅ 麦克风静音、摄像头开关
+- ✅ **视频画面自适应缩放**（完整显示不裁剪），视频区域不出现滚动条
 - ✅ 支持 2 人及更多人的网状（Mesh）P2P 连接——房间内每人之间都有一条直连
 - ✅ 完美协商（Perfect Negotiation），自动处理双方同时发起连接的冲突
 - ✅ 输入状态提示、逐连接的状态指示灯
+- ✅ **IPv4 + IPv6 双栈监听**，局域网设备可直接访问
 - ✅ 响应式布局：PC（1080p ~ 2160p）与移动端（手机/平板），Chrome 为主、兼容 Safari
 - ✅ HTTPS（OpenSSL 本地证书）+ 守护进程（崩溃自动重启）
 
@@ -19,14 +23,24 @@
 
 ```bash
 npm install
-npm run gen-cert   # 生成本地 HTTPS 证书（需要 openssl；跳过则以 HTTP 运行）
+npm run gen-cert   # 生成自签名证书（需要 openssl；跳过则以 HTTP 运行）
 npm run daemon     # 守护模式启动（崩溃自动重启）；或 npm start 前台启动
 ```
 
-打开 **https://localhost:8887**（自签名证书首次访问需点「高级 → 继续访问」），输入房间 ID 和昵称进入房间。
+打开 **https://localhost:8887**（自签名证书首次访问需点「高级 → 继续访问」），输入房间 ID 和昵称进入房间。进入后地址栏变为 `…:8887/#room=房间ID&name=昵称`，直接收藏即可。
 
-- 局域网其他设备：访问 `https://<本机IP>:8887#房间ID`（打开后自动填入房间 ID）
-- 不带证书运行时用 `http://localhost:8887`（设置环境变量 `CHAT_INSECURE=1` 跳过证书检查提示）
+### 局域网 / IPv6 访问
+
+服务默认双栈监听（`::`），无需关心本机 IP，IPv4 与 IPv6 客户端均可访问：
+
+- 局域网设备：`https://<本机任意IP>:8887/#room=房间ID&name=昵称`
+- IPv6：`https://[<IPv6地址>]:8887`
+
+Windows 首次对外提供服务需放行防火墙（管理员 PowerShell，执行一次）：
+
+```powershell
+netsh advfirewall firewall add rule name="chat 8887" dir=in action=allow protocol=TCP localport=8887
+```
 
 ## 架构
 
@@ -51,11 +65,14 @@ npm run daemon     # 守护模式启动（崩溃自动重启）；或 npm start 
 
 ```
 chat/
-├── server.js          # 信令服务器（HTTP/HTTPS，端口 8887）
+├── server.js          # 信令服务器（HTTP/HTTPS 双栈，端口 8887）
 ├── daemon.sh          # 守护脚本（bash 版，Unix / Git Bash）
 ├── scripts/
-│   ├── daemon.js      # 守护进程（Node 版，跨平台，推荐 Windows 使用）
-│   └── gen-cert.sh    # OpenSSL 生成自签名证书
+│   ├── daemon.ps1     # 守护进程（PowerShell 版，Windows 推荐）
+│   ├── daemon.js      # 守护进程（Node 版，跨平台备用）
+│   ├── gen-cert.ps1   # OpenSSL 生成自签名证书（PowerShell）
+│   ├── gen-cert.sh    # OpenSSL 生成自签名证书（bash）
+│   └── test-signaling.mjs  # 信令服务器冒烟测试
 ├── public/
 │   ├── index.html     # 页面（大厅 + 房间）
 │   ├── app.js         # WebRTC 网状连接、聊天、设备管理
@@ -65,7 +82,10 @@ chat/
 
 ## 说明
 
-- 默认端口 `8887`，可用环境变量 `PORT` 修改；监听地址 `HOST` 默认 `0.0.0.0`。
+- 默认端口 `8887`（环境变量 `PORT` 修改）；监听 `::` 双栈，IPv4/IPv6 均可访问（环境变量 `HOST` 可改）。
+- **链接书签**：进入房间后地址含 `#room=xxx&name=yyy`，同时含两者时打开链接自动进入聊天室。
+- **设备记忆**：摄像头/麦克风/扬声器的选择保存在浏览器 localStorage，下次聊天自动使用。
+- 自签名证书 SAN 含 `localhost` / `127.0.0.1` / `::1`；通过局域网 IP 首次访问需在浏览器选择「继续访问」。如需减少警告可追加：`npm run gen-cert -- 192.168.x.x`。
 - NAT 穿透仅使用公共 STUN 服务器；若双方都处于对称型 NAT 后可能无法直连，需要自建 TURN 服务器（在 `public/app.js` 的 `RTC_CONFIG.iceServers` 中添加 `turn:` 条目）。
-- 自签名证书只对本机与生成了证书时收录的 IP 有效；IP 变化后重新运行 `npm run gen-cert 192.168.x.x`。
 - 浏览器兼容：Chrome/Edge 完整支持（含扬声器选择）；Safari 支持视频/文字/屏幕分享（扬声器选择暂不支持，已自动隐藏）。
+- 守护脚本：`npm run daemon`（PowerShell，Windows 推荐）；`npm run daemon:node`（跨平台 Node 版）；`npm run daemon:sh`（bash）。

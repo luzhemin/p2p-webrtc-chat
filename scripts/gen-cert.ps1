@@ -1,9 +1,9 @@
-﻿# 用 OpenSSL 生成自签名 HTTPS 证书（含 localhost 与本机局域网 IP）
+﻿# 用 OpenSSL 生成自签名 HTTPS 证书
 #
-# 用法:
-#   .\scripts\gen-cert.ps1                  # 自动探测本机局域网 IP
-#   .\scripts\gen-cert.ps1 192.168.1.100    # 追加指定 IP
-#   .\scripts\gen-cert.ps1 chat.example.com # 追加指定域名
+# 默认 SAN: localhost / 127.0.0.1 / ::1
+# 可选：为局域网 IP 减少浏览器警告时追加参数，例如:
+#   .\scripts\gen-cert.ps1 192.168.1.100
+#   （或 npm run gen-cert -- 192.168.1.100）
 #
 # 证书输出到项目根目录 cert/（key.pem、cert.pem），有效期 10 年。
 # 自签名证书首次访问时浏览器会提示不安全，选择「继续访问」即可。
@@ -37,7 +37,7 @@ if (-not $OpenSSL) {
 }
 
 # ---- 组装 SAN（subjectAltName） ----
-$San = 'DNS:localhost,IP:127.0.0.1'
+$San = 'DNS:localhost,IP:127.0.0.1,IP:::1'
 
 function Add-San([string]$Value) {
     if ([string]::IsNullOrWhiteSpace($Value)) { return }
@@ -50,16 +50,8 @@ function Add-San([string]$Value) {
     }
 }
 
-# 命令行追加
+# 可选：命令行追加 IP / 域名
 foreach ($arg in $args) { Add-San $arg }
-
-# 自动探测本机局域网 IPv4（私有网段，尽力而为）
-try {
-    $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -match '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)' } |
-        Select-Object -ExpandProperty IPAddress -Unique
-    foreach ($ip in $ips) { Add-San $ip }
-} catch { }
 
 Write-Host ">> OpenSSL: $OpenSSL"
 Write-Host ">> SAN: $San"

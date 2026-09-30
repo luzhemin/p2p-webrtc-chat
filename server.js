@@ -3,11 +3,13 @@ import https from 'node:https';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 8887;
-const HOST = process.env.HOST || '0.0.0.0';
+// 默认 '::' 双栈监听：同时接受 IPv4 与 IPv6 连接（局域网设备/IPv6 环境均可访问）
+const HOST = process.env.HOST || '::';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const CERT_DIR = path.join(__dirname, 'cert');
@@ -48,10 +50,7 @@ function requestHandler(req, res) {
   })();
 }
 
-import { readFile } from 'node:fs/promises';
-
 /* ---------------- HTTP / HTTPS ---------------- */
-
 // 默认使用 OpenSSL 生成的本地证书（cert/）开启 HTTPS；
 // 设置环境变量 CHAT_INSECURE=1 可强制 HTTP（仅建议本机调试用）。
 let server;
@@ -176,6 +175,24 @@ wss.on('connection', (ws) => {
   ws.on('error', leave);
 });
 
+// IPv6 双栈监听：'::' 同时接受 IPv4 与 IPv6 连接；环境不支持时回退 IPv4
+server.on('error', (err) => {
+  if (err.code === 'EADDRNOTAVAIL' && HOST === '::') {
+    console.log('⚠️ 当前环境不支持 IPv6 监听（::），回退为 IPv4（0.0.0.0）…');
+    server.listen(PORT, '0.0.0.0');
+  } else if (err.code === 'EADDRINUSE') {
+    console.error(`❌ 端口 ${PORT} 已被占用，请检查或用环境变量 PORT 指定其他端口`);
+    process.exit(1);
+  } else {
+    console.error('❌ 监听失败:', err.message);
+    process.exit(1);
+  }
+});
+
 server.listen(PORT, HOST, () => {
+  const stack = HOST === '::' ? 'IPv4 + IPv6 双栈' : `IPv4 (${HOST})`;
   console.log(`✅ P2P WebRTC 聊天室已启动: ${scheme}://localhost:${PORT} (${scheme.toUpperCase()})`);
+  console.log(`   监听 ${stack}，端口 ${PORT}`);
+  console.log(`   本机 IPv6 访问: ${scheme}://[::1]:${PORT}`);
+  console.log('   局域网设备访问: ' + scheme + '://<本机IP>:' + PORT + '（自签名证书首次访问选择「继续访问」）');
 });
