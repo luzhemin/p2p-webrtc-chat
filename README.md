@@ -12,6 +12,7 @@
 - ✅ 屏幕分享（可随时开始/停止，结束后自动恢复摄像头）
 - ✅ 麦克风静音、摄像头开关
 - ✅ **舞台式视频布局**：所有成员小窗横排显示，点击任一小窗放大到主舞台，可自由切换放大对象（默认自动放大第一个加入的对方画面，只有自己时放大自己）
+- ✅ **文字聊天区默认隐藏**：点击顶部 💬 手动打开/收起，为视频让出全部空间；隐藏期间收到新消息时右下角弹出未读气泡（点击直接打开聊天）
 - ✅ 支持 2 人及更多人的网状（Mesh）P2P 连接——房间内每人之间都有一条直连
 - ✅ 完美协商（Perfect Negotiation），自动处理双方同时发起连接的冲突
 - ✅ 输入状态提示、逐连接的状态指示灯
@@ -41,6 +42,24 @@ npm run daemon     # 守护模式启动（崩溃自动重启）；或 npm start 
 ```powershell
 netsh advfirewall firewall add rule name="chat 8887" dir=in action=allow protocol=TCP localport=8887
 ```
+
+### 开机自启动（Windows 任务计划）
+
+任务 `chat-daemon`：**用户登录后延迟 15 秒**以隐藏窗口启动 `scripts/daemon.ps1`（含崩溃自动重启、防疯狂重启保护）。已注册，立即启动：
+
+```powershell
+Start-ScheduledTask -TaskName chat-daemon   # 立即启动服务（不等下次登录）
+Stop-ScheduledTask  -TaskName chat-daemon   # 停止守护及服务进程
+```
+
+重新注册 / 移除：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1           # 注册（可重复执行）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1 -Remove  # 移除任务
+```
+
+手动配置任务计划（可选）：程序 `powershell.exe`，参数 `-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\Sandisk\chat\scripts\daemon.ps1"`，触发器「登录时」并延迟 15 秒，勾选「任务失败时重启」，取消运行时长限制（需常驻）。
 
 ## 架构
 
@@ -72,11 +91,13 @@ chat/
 │   ├── daemon.js      # 守护进程（Node 版，跨平台备用）
 │   ├── gen-cert.ps1   # OpenSSL 生成自签名证书（PowerShell）
 │   ├── gen-cert.sh    # OpenSSL 生成自签名证书（bash）
+│   ├── install-task.ps1  # 注册/移除开机自启动任务计划（chat-daemon）
 │   └── test-signaling.mjs  # 信令服务器冒烟测试
 ├── public/
 │   ├── index.html     # 页面（大厅 + 房间）
 │   ├── app.js         # WebRTC 网状连接、聊天、设备管理
 │   └── style.css      # 响应式样式
+├── img/               # 网站图标（/img/* 路由此处提供）
 └── cert/              # 本地生成的证书（git 忽略）
 ```
 
@@ -89,3 +110,4 @@ chat/
 - NAT 穿透仅使用公共 STUN 服务器；若双方都处于对称型 NAT 后可能无法直连，需要自建 TURN 服务器（在 `public/app.js` 的 `RTC_CONFIG.iceServers` 中添加 `turn:` 条目）。
 - 浏览器兼容：Chrome/Edge 完整支持（含扬声器选择）；Safari 支持视频/文字/屏幕分享（扬声器选择暂不支持，已自动隐藏）。
 - 守护脚本：`npm run daemon`（PowerShell，Windows 推荐）；`npm run daemon:node`（跨平台 Node 版）；`npm run daemon:sh`（bash）。
+- 开机自启动：Windows 任务计划 `chat-daemon`（登录后延迟 15 秒），见「快速开始 → 开机自启动」。

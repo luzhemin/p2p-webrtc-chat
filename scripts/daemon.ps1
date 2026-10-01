@@ -5,7 +5,8 @@
 $ErrorActionPreference = 'Continue'
 
 # 将 Ctrl+C 作为普通键盘输入读取，由守护循环自行处理（而不是直接终止脚本）
-[Console]::TreatControlCAsInput = $true
+# 无控制台环境（任务计划隐藏窗口/后台运行）下该设置会抛错，忽略即可
+try { [Console]::TreatControlCAsInput = $true } catch { }
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Server = Join-Path $Root 'server.js'
