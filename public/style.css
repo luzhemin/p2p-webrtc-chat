@@ -469,3 +469,20 @@ input, select {
   #messages { padding: 10px; }
   .msg { max-width: 92%; }
 }
+
+/* ---------------- 横屏（PC / 平板横置）：小窗条移至右侧竖排 ----------------
+   竖屏（及基线布局）保持小窗在下方横排；由 orientation 动态切换 */
+
+@media (orientation: landscape) {
+  #video-area {
+    flex-direction: row; /* 主舞台在左，小窗条在右 */
+  }
+
+  #tile-strip {
+    flex-direction: column;
+    overflow-x: hidden;
+    overflow-y: auto; /* 成员多时纵向滚动（滚动条隐藏，可滚轮/拖动） */
+    padding-bottom: 0;
+    min-height: 0;
+  }
+}
