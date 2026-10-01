@@ -256,7 +256,7 @@ input, select {
 /* ---------- 聊天区 ---------- */
 
 #chat-panel {
-  width: 280px;
+  width: 320px; /* 横屏侧边聊天区（竖屏由下方竖屏规则改为底部全宽） */
   flex: none;
   display: none; /* 默认隐藏，点击顶部 💬 手动打开 */
   flex-direction: column;
@@ -419,6 +419,7 @@ input, select {
 @media (min-width: 1600px) {
   #tile-strip .tile { width: 220px; }
   #video-area { gap: 14px; }
+  #chat-panel { width: 360px; } /* 大屏横屏聊天区进一步加宽 */
   #room main { max-width: 1800px; width: 100%; margin: 0 auto; }
 }
 
@@ -433,7 +434,7 @@ input, select {
 /* ---------------- 平板（<=1024px） ---------------- */
 
 @media (max-width: 1024px) {
-  #chat-panel { width: 240px; }
+  #chat-panel { width: 260px; }
 }
 
 /* ---------------- 手机（<=720px） ---------------- */
@@ -449,7 +450,13 @@ input, select {
 
   #tile-strip .tile { width: 118px; }
 
-  /* 聊天改为右侧抽屉，display 恒为 flex（动画靠 transform），默认收起 */
+  #messages { padding: 10px; }
+  .msg { max-width: 92%; }
+}
+
+/* 横屏小手机（<=720px 横屏）：聊天仍用右侧抽屉，避免侧栏挤占视频空间
+   display 恒为 flex（动画靠 transform），默认收起 */
+@media (max-width: 720px) and (orientation: landscape) {
   #chat-panel {
     display: flex;
     position: fixed;
@@ -465,9 +472,22 @@ input, select {
     z-index: 20;
   }
   #chat-panel.open { transform: translateX(0); }
+}
 
-  #messages { padding: 10px; }
-  .msg { max-width: 92%; }
+/* ---------------- 竖屏（平板竖置 / 手机 / 竖屏显示器）：聊天区放屏幕底部 ----------------
+   视频区（舞台 + 小窗条）在上、聊天在下，上下分屏充分利用纵向空间 */
+
+@media (orientation: portrait) {
+  #room main {
+    flex-direction: column; /* 视频区在上，聊天区在下 */
+  }
+
+  #chat-panel {
+    width: auto; /* 底部面板占满全宽 */
+    height: clamp(200px, 34vh, 340px); /* 高度随屏幕高度自适应 */
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
 }
 
 /* ---------------- 横屏（PC / 平板横置）：小窗条移至右侧竖排 ----------------
