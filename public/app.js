@@ -60,6 +60,8 @@ const camBtn       = $('cam-btn');
 const shareBtn     = $('share-btn');
 const settingsBtn  = $('settings-btn');
 const chatToggleBtn = $('chat-toggle-btn');
+const chatBadge     = $('chat-badge');
+const chatBadgeCount = $('chat-badge-count');
 const leaveBtn     = $('leave-btn');
 const settingsPanel = $('settings-panel');
 const settingsClose = $('settings-close');
@@ -193,6 +195,7 @@ function resetRoomUI() {
   shareBtn.title = '屏幕分享';
   mediaRetryBtnHide();
   chatPanel.classList.remove('open');
+  clearUnread();
   typingBar.classList.add('hidden');
   closeSettings();
 }
@@ -509,6 +512,37 @@ function renderTyping() {
   }
 }
 
+/* ================= 聊天面板开关与未读气泡 ================= */
+
+let unreadCount = 0;
+
+function isChatOpen() {
+  return chatPanel.classList.contains('open');
+}
+
+/** 打开/关闭聊天面板；打开时清除未读气泡 */
+function setChatOpen(open) {
+  chatPanel.classList.toggle('open', open);
+  if (open) clearUnread();
+}
+
+/** 聊天面板隐藏期间收到消息：右下角弹出未读气泡 */
+function notifyUnread() {
+  unreadCount++;
+  chatBadgeCount.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
+  chatBadge.classList.remove('hidden');
+  // 重放弹出动画
+  chatBadge.classList.remove('pop');
+  void chatBadge.offsetWidth;
+  chatBadge.classList.add('pop');
+}
+
+function clearUnread() {
+  unreadCount = 0;
+  chatBadge.classList.add('hidden');
+  chatBadge.classList.remove('pop');
+}
+
 /* ================= 消息显示 ================= */
 
 function addChatMessage(msg, self) {
@@ -525,6 +559,8 @@ function addChatMessage(msg, self) {
   div.append(meta, body);
   messagesEl.append(div);
   messagesEl.scrollTop = messagesEl.scrollHeight;
+  // 面板隐藏期间收到对方消息 → 角落气泡提示
+  if (!self && !isChatOpen()) notifyUnread();
 }
 
 function addSystemMessage(text) {
@@ -988,8 +1024,9 @@ cameraSelect.addEventListener('change', () => switchCamera(cameraSelect.value));
 micSelect.addEventListener('change', () => switchMic(micSelect.value));
 speakerSelect.addEventListener('change', () => switchSpeaker(speakerSelect.value));
 
-chatToggleBtn.addEventListener('click', () => chatPanel.classList.toggle('open'));
-chatCloseBtn.addEventListener('click', () => chatPanel.classList.remove('open'));
+chatToggleBtn.addEventListener('click', () => setChatOpen(!isChatOpen()));
+chatCloseBtn.addEventListener('click', () => setChatOpen(false));
+chatBadge.addEventListener('click', () => setChatOpen(true));
 
 leaveBtn.addEventListener('click', leaveRoom);
 

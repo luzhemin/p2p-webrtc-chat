@@ -41,7 +41,7 @@
         <button id="share-btn" type="button" title="屏幕分享">🖥️</button>
         <button id="settings-btn" type="button" title="设备设置">⚙️</button>
         <button id="media-retry-btn" type="button" title="重新获取摄像头/麦克风" class="hidden">🔄 媒体</button>
-        <button id="chat-toggle-btn" type="button" title="聊天" class="mobile-only">💬</button>
+        <button id="chat-toggle-btn" type="button" title="显示/隐藏聊天">💬</button>
         <button id="leave-btn" type="button" class="danger">离开</button>
       </div>
     </header>
@@ -55,7 +55,7 @@
       <aside id="chat-panel">
         <div class="chat-head">
           <span>聊天</span>
-          <button id="chat-close-btn" type="button" class="icon-btn mobile-only">✕</button>
+          <button id="chat-close-btn" type="button" class="icon-btn">✕</button>
         </div>
         <div id="messages"></div>
         <div id="typing-bar" class="hidden"></div>
@@ -65,6 +65,9 @@
         </form>
       </aside>
     </main>
+
+    <!-- 聊天面板隐藏期间收到新消息：右下角气泡提示，点击打开聊天 -->
+    <button id="chat-badge" type="button" class="hidden" title="收到新消息，点击查看">💬 <span id="chat-badge-count">0</span></button>
 
     <!-- 设备设置弹窗 -->
     <div id="settings-panel" class="hidden">

@@ -55,8 +55,6 @@ button:disabled { opacity: .45; cursor: default; }
 
 .icon-btn { background: transparent; border: none; font-size: 16px; padding: 4px 8px; }
 
-.mobile-only { display: none; }
-
 input, select {
   font-family: inherit;
 }
@@ -260,12 +258,13 @@ input, select {
 #chat-panel {
   width: 280px;
   flex: none;
-  display: flex;
+  display: none; /* 默认隐藏，点击顶部 💬 手动打开 */
   flex-direction: column;
   border-left: 1px solid var(--border);
   background: var(--panel);
   min-height: 0;
 }
+#chat-panel.open { display: flex; }
 
 .chat-head {
   display: flex;
@@ -337,6 +336,30 @@ input, select {
 #chat-input:focus { border-color: var(--primary); }
 
 #chat-form .send-btn { flex: none; padding: 10px 16px; }
+
+/* 隐藏期间收到新消息的角落气泡提示 */
+#chat-badge {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 30;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .45);
+}
+#chat-badge:hover { filter: brightness(1.12); }
+#chat-badge.pop { animation: badge-pop .22s ease; }
+
+@keyframes badge-pop {
+  from { transform: scale(.5); opacity: 0; }
+  to   { transform: scale(1);  opacity: 1; }
+}
 
 /* ---------------- 设备设置弹窗 ---------------- */
 
@@ -416,8 +439,6 @@ input, select {
 /* ---------------- 手机（<=720px） ---------------- */
 
 @media (max-width: 720px) {
-  .mobile-only { display: inline-block; }
-
   #room header { padding: 8px 10px; }
   .controls { gap: 6px; }
   .controls button { padding: 8px 10px; font-size: 15px; }
@@ -428,8 +449,9 @@ input, select {
 
   #tile-strip .tile { width: 118px; }
 
-  /* 聊天改为右侧抽屉，默认隐藏 */
+  /* 聊天改为右侧抽屉，display 恒为 flex（动画靠 transform），默认收起 */
   #chat-panel {
+    display: flex;
     position: fixed;
     top: 52px;
     right: 0;
