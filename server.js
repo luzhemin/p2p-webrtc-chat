@@ -12,6 +12,7 @@ const PORT = process.env.PORT ? Number(process.env.PORT) : 8887;
 const HOST = process.env.HOST || '::';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const IMG_DIR = path.join(__dirname, 'img'); // 网站图标等图片（/img/* 路由）
 const CERT_DIR = path.join(__dirname, 'cert');
 const CERT_KEY = path.join(CERT_DIR, 'key.pem');
 const CERT_CRT = path.join(CERT_DIR, 'cert.pem');
@@ -33,15 +34,22 @@ function requestHandler(req, res) {
     try {
       let urlPath = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
       if (urlPath === '/') urlPath = '/index.html';
-      const filePath = path.normalize(path.join(PUBLIC_DIR, urlPath));
+      // /img/* 映射到项目根目录 img/（favicon 等）
+      let baseDir = PUBLIC_DIR;
+      if (urlPath.startsWith('/img/')) {
+        baseDir = IMG_DIR;
+        urlPath = urlPath.slice(4);
+      }
+      const filePath = path.normalize(path.join(baseDir, urlPath));
       // 防目录穿越
-      if (!filePath.startsWith(PUBLIC_DIR)) {
+      if (!filePath.startsWith(baseDir)) {
         res.writeHead(403).end('Forbidden');
         return;
       }
       const data = await readFile(filePath);
       res.writeHead(200, {
         'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+        'Cache-Control': 'no-cache', // 静态资源每次变更后浏览器及时拉取
       });
       res.end(data);
     } catch {

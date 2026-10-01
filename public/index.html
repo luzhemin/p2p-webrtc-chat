@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#0f1115">
   <title>P2P WebRTC 聊天室</title>
+  <link rel="icon" type="image/png" href="/img/favicon.png">
+  <link rel="apple-touch-icon" href="/img/favicon.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -45,7 +47,10 @@
     </header>
 
     <main>
-      <div id="video-grid"></div>
+      <div id="video-area">
+        <div id="main-stage"></div>
+        <div id="tile-strip"></div>
+      </div>
 
       <aside id="chat-panel">
         <div class="chat-head">

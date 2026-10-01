@@ -11,7 +11,7 @@
 - ✅ 文字聊天（走 WebRTC DataChannel，纯 P2P，不经服务器）
 - ✅ 屏幕分享（可随时开始/停止，结束后自动恢复摄像头）
 - ✅ 麦克风静音、摄像头开关
-- ✅ **视频画面自适应缩放**（完整显示不裁剪），视频区域不出现滚动条
+- ✅ **舞台式视频布局**：所有成员小窗横排显示，点击任一小窗放大到主舞台，可自由切换放大对象（默认自动放大第一个加入的对方画面，只有自己时放大自己）
 - ✅ 支持 2 人及更多人的网状（Mesh）P2P 连接——房间内每人之间都有一条直连
 - ✅ 完美协商（Perfect Negotiation），自动处理双方同时发起连接的冲突
 - ✅ 输入状态提示、逐连接的状态指示灯
@@ -36,7 +36,7 @@ npm run daemon     # 守护模式启动（崩溃自动重启）；或 npm start 
 - 局域网设备：`https://<本机任意IP>:8887/#room=房间ID&name=昵称`
 - IPv6：`https://[<IPv6地址>]:8887`
 
-Windows 首次对外提供服务需放行防火墙（管理员 PowerShell，执行一次）：
+如发现局域网/外网设备无法访问，可放行防火墙（管理员 PowerShell，执行一次，可选）：
 
 ```powershell
 netsh advfirewall firewall add rule name="chat 8887" dir=in action=allow protocol=TCP localport=8887

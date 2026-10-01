@@ -22,6 +22,8 @@ const state = {
   room: '',
   localStream: null,   // 本地摄像头/麦克风媒体流
   localVideo: null,    // 本地预览 <video> 元素
+  localTile: null,     // 本地画面块（舞台/小窗通用）
+  spotlightId: null,   // 显式选择放大的成员 id；null = 自动模式
   peers: new Map(),    // peerId -> PeerEntry；网状拓扑：与房间内每个成员各建一条 P2P 连接
   screenTrack: null,   // 屏幕分享轨道
   isScreenSharing: false,
@@ -45,7 +47,8 @@ const joinBtn      = $('join-btn');
 const lobbyError   = $('lobby-error');
 const roomLabel    = $('room-label');
 const onlineCount  = $('online-count');
-const videoGrid    = $('video-grid');
+const mainStage    = $('main-stage');
+const tileStrip    = $('tile-strip');
 const chatPanel    = $('chat-panel');
 const chatCloseBtn = $('chat-close-btn');
 const messagesEl   = $('messages');
@@ -161,7 +164,10 @@ function cleanup() {
   state.myId = null;
   state.room = '';
 
-  videoGrid.innerHTML = '';
+  mainStage.replaceChildren();
+  tileStrip.replaceChildren();
+  state.localTile = null;
+  state.spotlightId = null;
   messagesEl.innerHTML = '';
   typingPeers.clear();
   seenIds.clear();
@@ -280,6 +286,7 @@ function createPeer(remoteId, remoteName, initiator) {
 
   const pc = new RTCPeerConnection(RTC_CONFIG);
   const peer = {
+    id: remoteId,
     pc,
     name: remoteName,
     polite: state.myId < remoteId,
@@ -398,6 +405,8 @@ function removePeer(peerId) {
   for (const ch of peer.channels) { try { ch.close(); } catch { /* 忽略 */ } }
   typingPeers.delete(peerId);
   state.peers.delete(peerId);
+  if (state.spotlightId === peerId) state.spotlightId = null; // 被放大的成员离开 → 恢复自动模式
+  renderSpotlight();
   renderTyping();
   updateOnlineCount();
 }
@@ -526,7 +535,57 @@ function addSystemMessage(text) {
   messagesEl.scrollTop = messagesEl.scrollHeight;
 }
 
-/* ================= 视频画面 ================= */
+/* ================= 视频画面（舞台 + 小窗布局） ================= */
+
+/**
+ * 当前应放大显示的成员：
+ * 显式选择 > 自动模式（放大第一个加入的非本人画面；只有自己时放大自己）
+ */
+function currentSpotlightId() {
+  if (state.spotlightId) {
+    if (state.spotlightId === 'local' && state.localTile) return 'local';
+    if (state.peers.has(state.spotlightId)) return state.spotlightId;
+  }
+  // 自动模式：Map 按加入顺序迭代，取第一个对方成员
+  const firstPeer = state.peers.keys().next().value;
+  return firstPeer || 'local';
+}
+
+/** 点击小窗选择放大；点击舞台上的画面恢复自动模式 */
+function selectSpotlight(id) {
+  state.spotlightId = (state.spotlightId === id) ? null : id;
+  renderSpotlight();
+}
+
+/** 重排画面：放大目标上主舞台，其余成员小窗横排（本人在前） */
+function renderSpotlight() {
+  if (!state.localTile && state.peers.size === 0) return;
+
+  const members = [];
+  if (state.localTile) members.push({ id: 'local', tile: state.localTile });
+  for (const [pid, peer] of state.peers) {
+    if (peer.tile) members.push({ id: pid, tile: peer.tile });
+  }
+  if (members.length === 0) return;
+
+  const targetId = currentSpotlightId();
+  const target = members.find((m) => m.id === targetId) || members[0];
+
+  // 主舞台
+  if (mainStage.firstElementChild !== target.tile) {
+    mainStage.replaceChildren(target.tile);
+  }
+  target.tile.classList.add('stage');
+  target.tile.classList.remove('strip');
+
+  // 小窗条
+  for (const m of members) {
+    if (m === target) continue;
+    m.tile.classList.remove('stage');
+    m.tile.classList.add('strip');
+    tileStrip.appendChild(m.tile);
+  }
+}
 
 function addLocalTile() {
   const tile = document.createElement('div');
@@ -547,8 +606,10 @@ function addLocalTile() {
   info.append(name);
 
   tile.append(video, info);
-  videoGrid.prepend(tile);
+  tile.addEventListener('click', () => selectSpotlight('local'));
+  state.localTile = tile;
   state.localVideo = video;
+  renderSpotlight();
 }
 
 function createRemoteTile(peer) {
@@ -571,10 +632,11 @@ function createRemoteTile(peer) {
   info.append(status, name);
 
   tile.append(video, info);
-  videoGrid.append(tile);
+  tile.addEventListener('click', () => selectSpotlight(peer.id));
 
   peer.tile = tile;
   updateTileStatus(peer);
+  renderSpotlight();
 }
 
 function attachRemoteTile(peer) {
