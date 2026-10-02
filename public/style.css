@@ -148,6 +148,14 @@ input, select {
 
 .controls { display: flex; gap: 8px; flex: none; }
 
+/* 通话时长：等宽数字避免秒数跳动时宽度抖动 */
+#call-timer {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .3px;
+}
+
 #room main {
   flex: 1;
   display: flex;

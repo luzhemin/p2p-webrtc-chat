@@ -47,6 +47,7 @@ const joinBtn      = $('join-btn');
 const lobbyError   = $('lobby-error');
 const roomLabel    = $('room-label');
 const onlineCount  = $('online-count');
+const callTimer    = $('call-timer');
 const mainStage    = $('main-stage');
 const tileStrip    = $('tile-strip');
 const chatPanel    = $('chat-panel');
@@ -125,6 +126,7 @@ async function joinRoom() {
   lobbyEl.classList.add('hidden');
   roomEl.classList.remove('hidden');
   resetRoomUI();
+  startCallTimer(); // 进入房间开始计通话时长
 
   addLocalTile();
   if (!state.localStream) {
@@ -177,6 +179,7 @@ function cleanup() {
 
   roomEl.classList.add('hidden');
   lobbyEl.classList.remove('hidden');
+  stopCallTimer();
   resetRoomUI();
   joinBtn.disabled = false;
   joinBtn.textContent = '进入房间';
@@ -707,6 +710,45 @@ function updateTileStatus(peer) {
 function updateOnlineCount() {
   onlineCount.textContent = `👥 ${1 + state.peers.size} 人在线`;
 }
+
+/* ================= 通话时长计时 ================= */
+
+let callTimerHandle = null;
+let callStartedAt = 0;
+
+/** 时长格式：不足 1 小时 → mm:ss；≥1 小时 → h:mm:ss */
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const s = total % 60;
+  const m = Math.floor(total / 60) % 60;
+  const h = Math.floor(total / 3600);
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/** 每次渲染都按时间戳重算，即使后台标签节流导致间隔不准也不会累计误差 */
+function renderCallTimer() {
+  callTimer.textContent = '⏱ ' + formatDuration(Date.now() - callStartedAt);
+}
+
+function startCallTimer() {
+  stopCallTimer();
+  callStartedAt = Date.now();
+  callTimer.classList.remove('hidden');
+  renderCallTimer();
+  callTimerHandle = setInterval(renderCallTimer, 1000);
+}
+
+function stopCallTimer() {
+  if (callTimerHandle) { clearInterval(callTimerHandle); callTimerHandle = null; }
+  callTimer.classList.add('hidden');
+  callTimer.textContent = '⏱ 00:00';
+}
+
+// 切回标签页时立即校正（后台标签 setInterval 可能被节流）
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && callTimerHandle) renderCallTimer();
+});
 
 /* ================= 媒体：获取 / 开关 / 切换 ================= */
 
