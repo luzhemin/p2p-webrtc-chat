@@ -195,9 +195,12 @@ input, select {
   background: rgba(0, 0, 0, .55);
   border: none;
   color: #fff;
-  padding: 6px 10px;
+  height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 15px;
-  line-height: 20px;
   border-radius: 8px;
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
@@ -249,7 +252,7 @@ input, select {
   display: block;
 }
 
-.tile.strip .tile-info { font-size: 12px; padding: 3px 8px; }
+.tile.strip .tile-info { font-size: 12px; padding: 0 8px; }
 
 .tile.local video { transform: scaleX(-1); }
 .tile.local video.no-mirror { transform: none; }
@@ -265,17 +268,20 @@ input, select {
   background: rgba(0, 0, 0, .55);
   border: none;
   color: #fff;
-  padding: 4px 8px;
+  height: 24px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 14px;
-  line-height: 18px;
   border-radius: 6px;
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
 }
 .tile-mute:hover { background: rgba(0, 0, 0, .75); }
 
-/* 放大状态：让开右下角的舞台全屏按钮 */
-.tile.stage .tile-mute { right: 54px; bottom: 10px; }
+/* 放大状态：让开右下角的舞台全屏按钮，三者等高同底线成一行 */
+.tile.stage .tile-mute { right: 54px; bottom: 10px; height: 28px; }
 
 .tile-info {
   position: absolute;
@@ -285,12 +291,20 @@ input, select {
   align-items: center;
   gap: 6px;
   background: rgba(0, 0, 0, .55);
-  padding: 4px 10px;
+  height: 24px;
+  padding: 0 10px;
   border-radius: 999px;
   font-size: 14px;
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px); /* Safari */
-  max-width: calc(100% - 16px);
+  max-width: calc(100% - 56px); /* 让开右下角静音按钮，长名字省略号截断 */
+}
+
+/* 放大状态：与静音/全屏按钮同高同底线（28px @ bottom 10px），中心线水平对齐 */
+.tile.stage .tile-info {
+  height: 28px;
+  bottom: 10px;
+  max-width: calc(100% - 105px);
 }
 
 .tile-name {
