@@ -66,6 +66,9 @@ const chatBadgeCount = $('chat-badge-count');
 const fsPageBtn     = $('fs-page-btn');
 const fsStageBtn    = $('fs-stage-btn');
 const leaveBtn     = $('leave-btn');
+const leaveConfirmPanel = $('leave-confirm');
+const leaveCancelBtn = $('leave-cancel-btn');
+const leaveConfirmBtn = $('leave-confirm-btn');
 const settingsPanel = $('settings-panel');
 const settingsClose = $('settings-close');
 const cameraSelect = $('camera-select');
@@ -191,6 +194,7 @@ function cleanup() {
   roomEl.classList.add('hidden');
   lobbyEl.classList.remove('hidden');
   stopCallTimer();
+  closeLeaveConfirm();
   resetRoomUI();
   joinBtn.disabled = false;
   joinBtn.textContent = '进入房间';
@@ -1124,7 +1128,7 @@ settingsPanel.addEventListener('click', (e) => {
   if (e.target === settingsPanel) closeSettings(); // 点击遮罩关闭
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeSettings();
+  if (e.key === 'Escape') { closeSettings(); closeLeaveConfirm(); }
 });
 
 cameraSelect.addEventListener('change', () => switchCamera(cameraSelect.value));
@@ -1135,7 +1139,22 @@ chatToggleBtn.addEventListener('click', () => setChatOpen(!isChatOpen()));
 chatCloseBtn.addEventListener('click', () => setChatOpen(false));
 chatBadge.addEventListener('click', () => setChatOpen(true));
 
-leaveBtn.addEventListener('click', leaveRoom);
+// 离开房间：二次确认弹窗（默认焦点在「取消」，防误触回车直接退出）
+function openLeaveConfirm() {
+  leaveConfirmPanel.classList.remove('hidden');
+  leaveCancelBtn.focus();
+}
+
+function closeLeaveConfirm() {
+  leaveConfirmPanel.classList.add('hidden');
+}
+
+leaveBtn.addEventListener('click', openLeaveConfirm);
+leaveCancelBtn.addEventListener('click', () => { closeLeaveConfirm(); leaveBtn.focus(); });
+leaveConfirmBtn.addEventListener('click', () => { closeLeaveConfirm(); leaveRoom(); });
+leaveConfirmPanel.addEventListener('click', (e) => {
+  if (e.target === leaveConfirmPanel) closeLeaveConfirm(); // 点击遮罩取消
+});
 
 // 设备热插拔时刷新列表
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {

@@ -445,6 +445,44 @@ input, select {
 .settings-card select:focus { border-color: var(--primary); }
 .settings-card select:disabled { opacity: .5; }
 
+/* ---------------- 离开房间二次确认 ---------------- */
+
+#leave-confirm {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 30;
+  padding: 20px;
+}
+
+.confirm-card {
+  width: 100%;
+  max-width: 320px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+}
+
+.confirm-text {
+  margin: 0 0 16px;
+  font-size: 15px;
+  text-align: center;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.confirm-actions button {
+  flex: 1;
+  padding: 8px 10px;
+}
+
 /* ---------------- 大屏（2K / 4K）适配 ---------------- */
 
 @media (min-width: 1600px) {
