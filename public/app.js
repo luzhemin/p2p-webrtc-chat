@@ -63,6 +63,8 @@ const settingsBtn  = $('settings-btn');
 const chatToggleBtn = $('chat-toggle-btn');
 const chatBadge     = $('chat-badge');
 const chatBadgeCount = $('chat-badge-count');
+const fsPageBtn     = $('fs-page-btn');
+const fsStageBtn    = $('fs-stage-btn');
 const leaveBtn     = $('leave-btn');
 const settingsPanel = $('settings-panel');
 const settingsClose = $('settings-close');
@@ -168,7 +170,16 @@ function cleanup() {
   state.myId = null;
   state.room = '';
 
-  mainStage.replaceChildren();
+  // 若正处于舞台全屏则退出，避免空舞台占满屏幕
+  if (currentFullscreenEl() === mainStage) {
+    try {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      const p = exit && exit.call(document);
+      if (p && p.catch) p.catch(() => { /* 忽略 */ });
+    } catch { /* 忽略 */ }
+  }
+
+  mainStage.replaceChildren(fsStageBtn);
   tileStrip.replaceChildren();
   state.localTile = null;
   state.spotlightId = null;
@@ -610,9 +621,9 @@ function renderSpotlight() {
   const targetId = currentSpotlightId();
   const target = members.find((m) => m.id === targetId) || members[0];
 
-  // 主舞台
-  if (mainStage.firstElementChild !== target.tile) {
-    mainStage.replaceChildren(target.tile);
+  // 主舞台（浮动全屏按钮保留在舞台内，保证全屏后可点击退出）
+  if (mainStage.firstElementChild !== target.tile || mainStage.lastElementChild !== fsStageBtn) {
+    mainStage.replaceChildren(target.tile, fsStageBtn);
   }
   target.tile.classList.add('stage');
   target.tile.classList.remove('strip');
@@ -749,6 +760,60 @@ function stopCallTimer() {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && callTimerHandle) renderCallTimer();
 });
+
+/* ================= 全屏（网页全屏 / 舞台全屏） ================= */
+
+/** 当前处于全屏的元素（兼容 webkit 前缀），无则返回 null */
+function currentFullscreenEl() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+/** 让指定元素进入/退出全屏（同一元素再点为退出；已有其他元素全屏则先退后进） */
+function toggleFullscreen(el) {
+  const cur = currentFullscreenEl();
+  const exitFs = () => {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) { const p = exit.call(document); if (p && p.catch) p.catch(() => { /* 忽略 */ }); }
+  };
+  const enterFs = () => {
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!req) return; // 浏览器不支持（如 iOS Safari 不支持任意元素全屏）
+    try { const p = req.call(el); if (p && p.catch) p.catch(() => { /* 用户拒绝或不支持，静默 */ }); }
+    catch { /* 忽略 */ }
+  };
+
+  if (cur === el) {
+    exitFs();
+  } else if (cur) {
+    // 部分浏览器不支持全屏中直接替换元素：先退出，收到事件后再进入
+    const onChange = () => {
+      document.removeEventListener('fullscreenchange', onChange);
+      document.removeEventListener('webkitfullscreenchange', onChange);
+      enterFs();
+    };
+    document.addEventListener('fullscreenchange', onChange);
+    document.addEventListener('webkitfullscreenchange', onChange);
+    exitFs();
+  } else {
+    enterFs();
+  }
+}
+
+/** 按当前全屏状态同步两个按钮的高亮与提示文字 */
+function syncFullscreenBtns() {
+  const cur = currentFullscreenEl();
+  const pageFs = cur === document.documentElement;
+  const stageFs = cur === mainStage;
+  fsPageBtn.classList.toggle('active', pageFs);
+  fsPageBtn.title = pageFs ? '退出网页全屏' : '网页全屏';
+  fsStageBtn.classList.toggle('active', stageFs);
+  fsStageBtn.title = stageFs ? '退出舞台全屏' : '舞台全屏';
+}
+
+fsPageBtn.addEventListener('click', () => toggleFullscreen(document.documentElement));
+fsStageBtn.addEventListener('click', () => toggleFullscreen(mainStage));
+document.addEventListener('fullscreenchange', syncFullscreenBtns);
+document.addEventListener('webkitfullscreenchange', syncFullscreenBtns);
 
 /* ================= 媒体：获取 / 开关 / 切换 ================= */
 

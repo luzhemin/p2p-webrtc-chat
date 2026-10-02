@@ -150,7 +150,7 @@ input, select {
 
 .controls { display: flex; gap: 8px; flex: none; }
 
-#online-count { white-space: nowrap; }
+#online-count { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; } /* 可收缩省略，保证计时器永不被裁切 */
 
 /* 通话时长：等宽数字避免秒数跳动时宽度抖动 */
 #call-timer {
@@ -179,11 +179,31 @@ input, select {
 
 /* 主舞台：放大的画面 */
 #main-stage {
+  position: relative; /* 作为右下角浮动全屏按钮的定位基准 */
   flex: 1;
   display: flex;
   min-width: 0;
   min-height: 0;
 }
+
+/* 舞台右下角浮动全屏按钮（舞台全屏时仍在画面内，可点击退出全屏） */
+#fs-stage-btn {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 6;
+  background: rgba(0, 0, 0, .55);
+  border: 1px solid rgba(255, 255, 255, .25);
+  color: #fff;
+  padding: 6px 10px;
+  font-size: 15px;
+  line-height: 20px;
+  border-radius: 8px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+#fs-stage-btn:hover { background: rgba(0, 0, 0, .75); border-color: var(--primary); }
+#fs-stage-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
 
 #main-stage .tile {
   flex: 1;
@@ -453,6 +473,7 @@ input, select {
 @media (max-width: 720px) {
   #room header { padding: 8px 10px; gap: 6px; }
   #online-count { display: none; } /* 窄屏头部空间有限：保证房间徽章 + 计时 + 按钮一行放下 */
+  #fs-page-btn { display: none; } /* 手机头部空间不足；iOS Safari 不支持任意元素全屏（舞台全屏按钮在舞台上，不受影响） */
   .room-info { gap: 8px; }
   .controls { gap: 3px; }
   .controls button { padding: 8px 2px; font-size: 15px; }
