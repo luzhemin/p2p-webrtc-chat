@@ -27,8 +27,8 @@ body {
 }
 
 .hidden { display: none !important; }
-.muted { color: var(--muted); font-size: 13px; }
-.error { color: var(--danger); font-size: 13px; min-height: 18px; margin-top: 8px; }
+.muted { color: var(--muted); font-size: 14px; }
+.error { color: var(--danger); font-size: 14px; min-height: 18px; margin-top: 8px; }
 
 button {
   cursor: pointer;
@@ -36,7 +36,8 @@ button {
   background: var(--panel-2);
   color: var(--text);
   border-radius: 8px;
-  font-size: 14px;
+  font-size: 15px;
+  line-height: 20px; /* 锁定行高：字体增大时按钮/头部高度保持不变 */
   padding: 8px 14px;
   transition: background .15s, border-color .15s, opacity .15s;
 }
@@ -133,20 +134,23 @@ input, select {
   flex: none;
 }
 
-.room-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.room-info { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; }
 
 .room-badge {
   background: var(--panel-2);
   border: 1px solid var(--border);
   padding: 4px 12px;
   border-radius: 999px;
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 17px; /* 锁定高度 27px，不随字体增大 */
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .controls { display: flex; gap: 8px; flex: none; }
+
+#online-count { white-space: nowrap; }
 
 /* 通话时长：等宽数字避免秒数跳动时宽度抖动 */
 #call-timer {
@@ -169,7 +173,6 @@ input, select {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
   min-width: 0;
   min-height: 0;
 }
@@ -226,7 +229,7 @@ input, select {
   display: block;
 }
 
-.tile.strip .tile-info { font-size: 11px; padding: 3px 8px; }
+.tile.strip .tile-info { font-size: 12px; padding: 3px 8px; }
 
 .tile.local video { transform: scaleX(-1); }
 .tile.local video.no-mirror { transform: none; }
@@ -243,7 +246,7 @@ input, select {
   background: rgba(0, 0, 0, .55);
   padding: 4px 10px;
   border-radius: 999px;
-  font-size: 13px;
+  font-size: 14px;
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px); /* Safari */
   max-width: calc(100% - 16px);
@@ -280,7 +283,7 @@ input, select {
   justify-content: space-between;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
-  font-size: 14px;
+  font-size: 15px;
   color: var(--muted);
   flex: none;
 }
@@ -300,12 +303,12 @@ input, select {
   padding: 8px 12px;
   border-radius: 10px;
   background: var(--panel-2);
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.5;
   word-break: break-word;
 }
 
-.msg .msg-meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.msg .msg-meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 
 .msg.self { align-self: flex-end; background: var(--primary); color: #fff; }
 .msg.self .msg-meta { color: rgba(255, 255, 255, .75); }
@@ -314,13 +317,13 @@ input, select {
   align-self: center;
   background: transparent;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
   text-align: center;
   max-width: 100%;
   padding: 2px 8px;
 }
 
-#typing-bar { padding: 0 12px 4px; font-size: 12px; color: var(--muted); flex: none; }
+#typing-bar { padding: 0 12px 4px; font-size: 13px; color: var(--muted); flex: none; }
 
 #chat-form {
   display: flex;
@@ -343,7 +346,7 @@ input, select {
 }
 #chat-input:focus { border-color: var(--primary); }
 
-#chat-form .send-btn { flex: none; padding: 10px 16px; }
+#chat-form .send-btn { flex: none; padding: 9px 16px; } /* 行高锁定后调小纵向内边距，表单总高不变 */
 
 /* 隐藏期间收到新消息的角落气泡提示 */
 #chat-badge {
@@ -356,7 +359,7 @@ input, select {
   border-radius: 999px;
   background: var(--primary);
   color: #fff;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   cursor: pointer;
   box-shadow: 0 4px 16px rgba(0, 0, 0, .45);
@@ -434,9 +437,9 @@ input, select {
 @media (min-width: 2100px) {
   :root { --radius: 14px; }
   #tile-strip .tile { width: 280px; }
-  #video-area { gap: 18px; padding: 20px; }
+  #video-area { gap: 18px; }
   #room main { max-width: 2000px; }
-  .msg { font-size: 15px; }
+  .msg { font-size: 16px; }
 }
 
 /* ---------------- 平板（<=1024px） ---------------- */
@@ -448,13 +451,15 @@ input, select {
 /* ---------------- 手机（<=720px） ---------------- */
 
 @media (max-width: 720px) {
-  #room header { padding: 8px 10px; }
-  .controls { gap: 6px; }
-  .controls button { padding: 8px 10px; font-size: 15px; }
+  #room header { padding: 8px 10px; gap: 6px; }
+  #online-count { display: none; } /* 窄屏头部空间有限：保证房间徽章 + 计时 + 按钮一行放下 */
+  .room-info { gap: 8px; }
+  .controls { gap: 3px; }
+  .controls button { padding: 8px 2px; font-size: 15px; }
 
   #room main { flex-direction: column; }
 
-  #video-area { gap: 6px; padding: 8px; }
+  #video-area { gap: 6px; }
 
   #tile-strip .tile { width: 118px; }
 
