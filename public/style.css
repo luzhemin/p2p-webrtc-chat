@@ -256,6 +256,27 @@ input, select {
 .tile.local video.cam-off { transform: scaleX(-1) brightness(.2); }
 .tile.local video.no-mirror.cam-off { transform: none; filter: brightness(.2); }
 
+/* 视频窗口右下角静音按钮：自己 = 麦克风开关（与头部🎙️同步），他人 = 本地静音其声音 */
+.tile-mute {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 4;
+  background: rgba(0, 0, 0, .55);
+  border: none;
+  color: #fff;
+  padding: 4px 8px;
+  font-size: 14px;
+  line-height: 18px;
+  border-radius: 6px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.tile-mute:hover { background: rgba(0, 0, 0, .75); }
+
+/* 放大状态：让开右下角的舞台全屏按钮 */
+.tile.stage .tile-mute { right: 54px; bottom: 10px; }
+
 .tile-info {
   position: absolute;
   left: 8px;

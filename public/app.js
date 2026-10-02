@@ -135,7 +135,7 @@ async function joinRoom() {
 
   addLocalTile();
   if (!state.localStream) {
-    addSystemMessage('⚠️ 未能获取摄像头/麦克风，当前为纯文字模式（点工具栏「⚙️ 设备设置」或「🔄」重试）');
+    addSystemMessage('⚠️ 未能获取摄像头/麦克风，当前为纯文字模式（点工具栏「⚙️ 设备设置」或「↻」重试）');
     mediaRetryBtnShow();
   }
   // 房间 + 昵称写入链接，方便保存为书签
@@ -316,6 +316,7 @@ function createPeer(remoteId, remoteName, initiator) {
     channels: [],              // 与该成员之间的聊天数据通道（可能有冗余）
     stream: new MediaStream(), // 该成员的远端媒体流
     tile: null,
+    audioMuted: false,         // 本地是否关闭了 TA 的声音（仅对自己生效，不通知他人）
   };
   state.peers.set(remoteId, peer);
 
@@ -659,10 +660,19 @@ function addLocalTile() {
   name.textContent = `${state.myName}（我）`;
   info.append(name);
 
-  tile.append(video, info);
+  const muteBtn = document.createElement('button');
+  muteBtn.type = 'button';
+  muteBtn.className = 'tile-mute';
+  muteBtn.addEventListener('click', (e) => {
+    e.stopPropagation(); // 阻止冒泡到瓦片，避免误触切换放大
+    toggleMic();
+  });
+
+  tile.append(video, info, muteBtn);
   tile.addEventListener('click', () => selectSpotlight('local'));
   state.localTile = tile;
   state.localVideo = video;
+  updateSelfMuteBtn();
   renderSpotlight();
 }
 
@@ -685,10 +695,19 @@ function createRemoteTile(peer) {
   name.textContent = peer.name;
   info.append(status, name);
 
-  tile.append(video, info);
+  const muteBtn = document.createElement('button');
+  muteBtn.type = 'button';
+  muteBtn.className = 'tile-mute';
+  muteBtn.addEventListener('click', (e) => {
+    e.stopPropagation(); // 阻止冒泡到瓦片，避免误触切换放大
+    togglePeerAudio(peer);
+  });
+
+  tile.append(video, info, muteBtn);
   tile.addEventListener('click', () => selectSpotlight(peer.id));
 
   peer.tile = tile;
+  updatePeerMuteBtn(peer);
   updateTileStatus(peer);
   renderSpotlight();
 }
@@ -852,6 +871,45 @@ function toggleTrack(kind, btn, onIcon, offIcon) {
   if (kind === 'video' && state.localVideo) {
     state.localVideo.classList.toggle('cam-off', !track.enabled);
   }
+  if (kind === 'audio') updateSelfMuteBtn();
+}
+
+/** 头部麦克风按钮与自己视频窗口静音按钮共用的切换入口 */
+function toggleMic() {
+  toggleTrack('audio', micBtn, '🎙️', '🔇');
+}
+
+/** 按当前麦克风状态刷新自己视频窗口右下角的静音按钮 */
+function updateSelfMuteBtn() {
+  const btn = state.localTile && state.localTile.querySelector('.tile-mute');
+  if (!btn) return;
+  const track = state.localStream && state.localStream.getTracks().find((t) => t.kind === 'audio');
+  if (!track) {
+    btn.textContent = '🔇';
+    btn.classList.add('off');
+    btn.title = '没有可用的麦克风';
+    return;
+  }
+  btn.textContent = track.enabled ? '🎙️' : '🔇';
+  btn.classList.toggle('off', !track.enabled);
+  btn.title = track.enabled ? '静音我的麦克风' : '麦克风已静音，点击恢复';
+}
+
+/** 关闭/恢复某个远端成员的声音（仅对本机生效，不影响房间里的其他人） */
+function togglePeerAudio(peer) {
+  peer.audioMuted = !peer.audioMuted;
+  const video = peer.tile && peer.tile.querySelector('video');
+  if (video) video.muted = peer.audioMuted;
+  updatePeerMuteBtn(peer);
+}
+
+/** 按静音状态刷新某远端成员视频窗口右下角的按钮 */
+function updatePeerMuteBtn(peer) {
+  const btn = peer.tile && peer.tile.querySelector('.tile-mute');
+  if (!btn) return;
+  btn.textContent = peer.audioMuted ? '🔇' : '🔊';
+  btn.classList.toggle('off', peer.audioMuted);
+  btn.title = peer.audioMuted ? '已关闭 TA 的声音，点击恢复' : '关闭 TA 的声音（仅自己听不到）';
 }
 
 /** 把视频轨道替换进所有 P2P 连接（切换摄像头 / 屏幕分享共用） */
@@ -1089,6 +1147,7 @@ if (mediaRetryBtn) {
           }
         }
         if (state.localVideo) state.localVideo.srcObject = state.localStream;
+        updateSelfMuteBtn(); // 同步自己窗口右下角的静音按钮状态
         addSystemMessage('✅ 摄像头/麦克风已开启');
         mediaRetryBtn.classList.add('hidden');
       } else {
@@ -1114,7 +1173,7 @@ chatForm.addEventListener('submit', (e) => {
   sendChatMessage(text);
 });
 
-micBtn.addEventListener('click', () => toggleTrack('audio', micBtn, '🎙️', '🔇'));
+micBtn.addEventListener('click', toggleMic);
 camBtn.addEventListener('click', () => toggleTrack('video', camBtn, '📷', '🚫'));
 
 shareBtn.addEventListener('click', () => {
