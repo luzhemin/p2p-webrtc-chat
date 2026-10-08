@@ -224,6 +224,7 @@ function cleanup() {
   seenIds.clear();
   outbox = [];
   outboxNoticeShown = false;
+  if (outboxTimer) { clearInterval(outboxTimer); outboxTimer = null; }
   state.localVideo = null;
 
   roomEl.classList.add('hidden');
@@ -390,10 +391,13 @@ function createPeer(remoteId, remoteName, initiator) {
 
   pc.onconnectionstatechange = () => {
     updateTileStatus(peer);
-    if (pc.connectionState === 'connected' && state.isScreenSharing && state.screenTrack) {
-      // 屏幕分享期间新加入的成员，补发屏幕轨道
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-      if (sender) sender.replaceTrack(state.screenTrack).catch(() => { /* 忽略 */ });
+    if (pc.connectionState === 'connected') {
+      flushOutboxFor(remoteId); // 第二重兜底：连接就绪即补发（即使错过了通道 onopen 事件）
+      if (state.isScreenSharing && state.screenTrack) {
+        // 屏幕分享期间新加入的成员，补发屏幕轨道
+        const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+        if (sender) sender.replaceTrack(state.screenTrack).catch(() => { /* 忽略 */ });
+      }
     }
     if (pc.connectionState === 'failed') {
       try { pc.restartIce(); } catch { /* 忽略 */ }
@@ -474,14 +478,16 @@ function removePeer(peerId) {
 function wireChannel(peer, channel) {
   peer.channels.push(channel);
 
-  channel.onopen = () => {
+  const onOpen = () => {
     updateTileStatus(peer);
     flushOutboxFor(peer.id); // 通道就绪 → 补发暂存消息
   };
+  channel.onopen = onOpen;
   channel.onclose = () => {
     peer.channels = peer.channels.filter((c) => c !== channel);
     updateTileStatus(peer);
-    purgeOutbox(peer.id); // 通道关闭 → 清理发给 TA 的暂存消息
+    // 注意：这里不清理发给 TA 的暂存消息 —— 通道可能只是瞬时断开（如 ICE 重启），
+    // 留着等通道重新就绪再补发；成员真正离开时由 removePeer 清理。
   };
   channel.onmessage = ({ data }) => {
     let msg;
@@ -497,6 +503,9 @@ function wireChannel(peer, channel) {
       showTyping(msg.from);
     }
   };
+  // 竞态兜底：通道在挂好处理器之前就已 open（接收端事件排队晚到）时
+  // onopen 永远不会再触发 —— 此时立即补发一次，避免消息卡在暂存队列
+  if (channel.readyState === 'open') onOpen();
 }
 
 function rememberId(id) {
@@ -544,6 +553,7 @@ function broadcastData(data) {
 
   outbox.push({ data, pending });
   if (outbox.length > 100) outbox.shift(); // 防异常堆积
+  ensureOutboxTimer(); // 启动自愈重试（清空后自动停止）
   if (!outboxNoticeShown) {
     outboxNoticeShown = true;
     addSystemMessage('⏳ P2P 通道建立中，消息已暂存，通道就绪后自动发送');
@@ -573,13 +583,33 @@ function flushOutboxFor(peerId) {
   if (!outbox.length) outboxNoticeShown = false; // 本轮结束，下次排队重新提示
 }
 
-/** 成员离开/通道关闭：把它从暂存消息的待送达名单中移除，名单清空则丢弃该条 */
+/** 成员真正离开：把它从暂存消息的待送达名单中移除，名单清空则丢弃该条 */
 function purgeOutbox(peerId) {
   for (let i = outbox.length - 1; i >= 0; i--) {
     outbox[i].pending.delete(peerId);
     if (outbox[i].pending.size === 0) outbox.splice(i, 1);
   }
   if (!outbox.length) outboxNoticeShown = false;
+}
+
+/** 第三重兜底（自愈）：暂存未清空时每 2 秒对所有未送达成员重试补发，
+ *  覆盖错过 onopen、连接就绪事件先于入队、send 暂时失败等一切漏发场景 */
+let outboxTimer = null;
+
+function ensureOutboxTimer() {
+  if (outboxTimer || !outbox.length) return;
+  outboxTimer = setInterval(retryOutbox, 2000);
+}
+
+function retryOutbox() {
+  if (!outbox.length) {
+    clearInterval(outboxTimer);
+    outboxTimer = null;
+    return;
+  }
+  const ids = new Set();
+  for (const entry of outbox) for (const id of entry.pending) ids.add(id);
+  for (const id of ids) flushOutboxFor(id);
 }
 
 /* ================= 输入状态提示 ================= */
