@@ -18,6 +18,8 @@
       <p class="sub">视频 + 文字聊天 + 屏幕分享<br>数据点对点直连，不经服务器中转</p>
       <label>房间 ID
         <input id="room-input" placeholder="例如: room-123" autocomplete="off" maxlength="64">
+        <!-- 历史房间下拉：聚焦输入框时出现，点击回填，✕ 删除该条记录 -->
+        <div id="room-history" class="hidden"></div>
       </label>
       <label>你的昵称
         <input id="name-input" placeholder="例如: 小明" autocomplete="off" maxlength="32">

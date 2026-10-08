@@ -45,6 +45,7 @@ const roomInput    = $('room-input');
 const nameInput    = $('name-input');
 const joinBtn      = $('join-btn');
 const lobbyError   = $('lobby-error');
+const roomHistoryEl = $('room-history');
 const roomLabel    = $('room-label');
 const onlineCount  = $('online-count');
 const callTimer    = $('call-timer');
@@ -98,6 +99,37 @@ function saveSettings() {
   try { localStorage.setItem('chat-settings', JSON.stringify(state.settings)); } catch { /* 忽略 */ }
 }
 
+/* ---- 房间历史（localStorage）：记住进入过的房间/昵称 ----
+   用于：下次打开时输入框默认值 + 聚焦房间框时的下拉列表（可选择、可删除） */
+const ROOM_HISTORY_KEY = 'chat-room-history';
+const ROOM_HISTORY_MAX = 10;
+
+function loadRoomHistory() {
+  try {
+    const list = JSON.parse(localStorage.getItem(ROOM_HISTORY_KEY) || '[]');
+    return Array.isArray(list)
+      ? list.filter((e) => e && typeof e.room === 'string' && e.room)
+      : [];
+  } catch { return []; }
+}
+
+function rememberRoom(room, name) {
+  try {
+    const list = loadRoomHistory().filter((e) => e.room !== room); // 同房间去重
+    list.unshift({ room, name, ts: Date.now() });                  // 最近在前
+    localStorage.setItem(ROOM_HISTORY_KEY, JSON.stringify(list.slice(0, ROOM_HISTORY_MAX)));
+  } catch { /* 忽略 */ }
+}
+
+function forgetRoom(room) {
+  try {
+    localStorage.setItem(
+      ROOM_HISTORY_KEY,
+      JSON.stringify(loadRoomHistory().filter((e) => e.room !== room))
+    );
+  } catch { /* 忽略 */ }
+}
+
 /* ================= 加入 / 离开 ================= */
 
 async function joinRoom() {
@@ -125,6 +157,7 @@ async function joinRoom() {
   state.joined = true;
   state.room = roomId;
   state.myName = name;
+  rememberRoom(roomId, name); // 记入历史（去重、最近在前、上限10条）
   roomLabel.textContent = roomId;
   updateOnlineCount();
 
@@ -1222,6 +1255,74 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   });
 }
 
+/* ================= 历史房间下拉 ================= */
+
+function renderRoomHistory() {
+  const list = loadRoomHistory();
+  roomHistoryEl.replaceChildren();
+  for (const item of list) {
+    const row = document.createElement('div');
+    row.className = 'history-row';
+    row.dataset.room = item.room;
+    row.dataset.name = item.name || '';
+
+    const room = document.createElement('span');
+    room.className = 'history-room';
+    room.textContent = item.room;
+
+    const nm = document.createElement('span');
+    nm.className = 'history-name';
+    nm.textContent = item.name || '';
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'history-del';
+    del.textContent = '✕';
+    del.title = '删除该记录';
+
+    row.append(room, nm, del);
+    roomHistoryEl.append(row);
+  }
+  return list.length;
+}
+
+function showRoomHistory() {
+  if (renderRoomHistory() > 0) roomHistoryEl.classList.remove('hidden');
+}
+
+function hideRoomHistory() {
+  roomHistoryEl.classList.add('hidden');
+}
+
+roomInput.addEventListener('focus', showRoomHistory);
+// 兜底：输入框已处于聚焦状态时（如刷新后焦点被恢复）点击不会再触发 focus 事件，
+// 这里对鼠标按下也幂等触发一次展开
+roomInput.addEventListener('mousedown', showRoomHistory);
+roomInput.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideRoomHistory(); });
+
+// 鼠标按下在下拉内时不抢焦点（否则输入框失焦会先隐藏下拉，点不到）
+roomHistoryEl.addEventListener('mousedown', (e) => e.preventDefault());
+
+roomHistoryEl.addEventListener('click', (e) => {
+  const row = e.target.closest('.history-row');
+  if (!row) return;
+  if (e.target.closest('.history-del')) { // 删除该条记录
+    forgetRoom(row.dataset.room);
+    if (renderRoomHistory() === 0) hideRoomHistory();
+    return;
+  }
+  // 点击行：回填房间与昵称（textContent 赋值，天然防注入）
+  roomInput.value = row.dataset.room;
+  nameInput.value = row.dataset.name;
+  hideRoomHistory();
+});
+
+// 点击下拉之外的地方（含昵称输入框、进入按钮）则收起
+document.addEventListener('mousedown', (e) => {
+  const field = roomInput.closest('label');
+  if (field && !field.contains(e.target)) hideRoomHistory();
+});
+
 /* ================= 初始化 ================= */
 
 // 先载入设备偏好（localStorage），再处理链接自动进入
@@ -1229,9 +1330,13 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 loadSettings();
 
 // 从链接解析 #room=xxx&name=yyy：同时含房间与昵称时自动进入聊天室（书签直达）
+// 链接参数优先（保持直达功能不变）；链接缺省的部分用本地历史记录的最近值兜底
 const hashParams = new URLSearchParams(location.hash.slice(1));
+const lastJoin = loadRoomHistory()[0];
 if (hashParams.get('room')) roomInput.value = hashParams.get('room');
+else if (lastJoin) roomInput.value = lastJoin.room;
 if (hashParams.get('name')) nameInput.value = hashParams.get('name');
+else if (lastJoin && lastJoin.name) nameInput.value = lastJoin.name;
 if (hashParams.get('room') && hashParams.get('name')) {
   joinRoom();
 }
