@@ -222,6 +222,8 @@ function cleanup() {
   messagesEl.innerHTML = '';
   typingPeers.clear();
   seenIds.clear();
+  outbox = [];
+  outboxNoticeShown = false;
   state.localVideo = null;
 
   roomEl.classList.add('hidden');
@@ -459,6 +461,7 @@ function removePeer(peerId) {
   if (peer.tile) peer.tile.remove();
   for (const ch of peer.channels) { try { ch.close(); } catch { /* 忽略 */ } }
   typingPeers.delete(peerId);
+  purgeOutbox(peerId);
   state.peers.delete(peerId);
   if (state.spotlightId === peerId) state.spotlightId = null; // 被放大的成员离开 → 恢复自动模式
   renderSpotlight();
@@ -471,10 +474,14 @@ function removePeer(peerId) {
 function wireChannel(peer, channel) {
   peer.channels.push(channel);
 
-  channel.onopen = () => updateTileStatus(peer);
+  channel.onopen = () => {
+    updateTileStatus(peer);
+    flushOutboxFor(peer.id); // 通道就绪 → 补发暂存消息
+  };
   channel.onclose = () => {
     peer.channels = peer.channels.filter((c) => c !== channel);
     updateTileStatus(peer);
+    purgeOutbox(peer.id); // 通道关闭 → 清理发给 TA 的暂存消息
   };
   channel.onmessage = ({ data }) => {
     let msg;
@@ -511,19 +518,68 @@ function sendChatMessage(text) {
   broadcastData(msg);
 }
 
-/** 通过所有已打开的 P2P 数据通道广播（不经过服务器） */
+/** 通过所有已打开的 P2P 数据通道广播（不经过服务器）
+ *  聊天消息：还有成员的通道没打开时先暂存，其通道就绪（onopen）后自动补发，
+ *  避免刚进房间/新成员刚加入的握手窗口期消息直接丢失并报「未能发送」；
+ *  输入状态等瞬时信息：没有打开的通道就直接丢弃（不暂存、不提示）。 */
+let outbox = [];                // 暂存队列：[{ data, pending: Set<peerId> }]，pending = 尚未送达的成员
+let outboxNoticeShown = false;  // 本轮暂存是否已提示过（避免重复刷屏）
+
 function broadcastData(data) {
-  let open = 0;
-  for (const peer of state.peers.values()) {
+  const reached = new Set();
+  for (const [peerId, peer] of state.peers) {
     for (const ch of peer.channels) {
       if (ch.readyState === 'open') {
-        try { ch.send(JSON.stringify(data)); open++; } catch { /* 忽略单个通道错误 */ }
+        try { ch.send(JSON.stringify(data)); reached.add(peerId); } catch { /* 忽略单个通道错误 */ }
       }
     }
   }
-  if (open === 0 && state.peers.size > 0) {
-    addSystemMessage('⚠️ P2P 通道尚未建立，消息未能发送');
+  if (data.kind !== 'chat') return; // 瞬时信息（如「正在输入」）不排队、不提示
+
+  const pending = new Set();
+  for (const peerId of state.peers.keys()) {
+    if (!reached.has(peerId)) pending.add(peerId);
   }
+  if (pending.size === 0) return; // 所有成员都已送达
+
+  outbox.push({ data, pending });
+  if (outbox.length > 100) outbox.shift(); // 防异常堆积
+  if (!outboxNoticeShown) {
+    outboxNoticeShown = true;
+    addSystemMessage('⏳ P2P 通道建立中，消息已暂存，通道就绪后自动发送');
+  }
+}
+
+/** 某成员的通道就绪：把暂存中发给 TA 的消息按顺序补发 */
+function flushOutboxFor(peerId) {
+  if (!outbox.length) return;
+  const peer = state.peers.get(peerId);
+  if (!peer) return;
+  const openChs = peer.channels.filter((c) => c.readyState === 'open');
+  if (!openChs.length) return;
+  const remain = [];
+  for (const entry of outbox) {
+    if (entry.pending.has(peerId)) {
+      const payload = JSON.stringify(entry.data);
+      let sent = false;
+      for (const ch of openChs) {
+        try { ch.send(payload); sent = true; } catch { /* 忽略 */ }
+      }
+      if (sent) entry.pending.delete(peerId);
+    }
+    if (entry.pending.size > 0) remain.push(entry);
+  }
+  outbox = remain;
+  if (!outbox.length) outboxNoticeShown = false; // 本轮结束，下次排队重新提示
+}
+
+/** 成员离开/通道关闭：把它从暂存消息的待送达名单中移除，名单清空则丢弃该条 */
+function purgeOutbox(peerId) {
+  for (let i = outbox.length - 1; i >= 0; i--) {
+    outbox[i].pending.delete(peerId);
+    if (outbox[i].pending.size === 0) outbox.splice(i, 1);
+  }
+  if (!outbox.length) outboxNoticeShown = false;
 }
 
 /* ================= 输入状态提示 ================= */
