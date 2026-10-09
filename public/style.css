@@ -241,6 +241,9 @@ input, select {
   min-width: 0;
   min-height: 0;
 }
+/* 舞台全屏时浏览器默认给全屏元素垫黑底 —— 改为页面底色，保持画面四周无黑边 */
+#main-stage:fullscreen,
+#main-stage:-webkit-full-screen { background: var(--bg); }
 
 /* 舞台右下角浮动全屏按钮（舞台全屏时仍在画面内，可点击退出全屏） */
 #fs-stage-btn {
@@ -292,20 +295,34 @@ input, select {
 
 .tile {
   position: relative;
-  background: #000;
+  background: var(--bg); /* 页面底色：视频按原比例居中时四周融入页面，不出现黑边 */
   border-radius: var(--radius);
   overflow: hidden;
   min-width: 0;
   min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .tile.stage { cursor: zoom-out; }
 
 .tile video {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;          /* 框体尺寸随视频流原生宽高比（JS 写入 aspect-ratio），居中显示 */
+  object-fit: contain;   /* 双保险：极端情况也不拉伸不裁剪 */
+  display: block;
+}
+
+/* 小窗条：铺满整个小窗（允许轻微裁剪），小图永不出现黑边 */
+#tile-strip .tile video {
   width: 100%;
   height: 100%;
-  object-fit: contain; /* 完整缩放画面，不裁剪 */
-  display: block;
+  max-width: none;
+  max-height: none;
+  object-fit: cover;
 }
 
 .tile.strip .tile-info { font-size: 12px; padding: 0 8px; }

@@ -763,6 +763,18 @@ function renderSpotlight() {
   }
 }
 
+/** 让 video 框体跟随视频流的原生宽高比（舞台按原始比例居中显示、四周融入页面底色，不拉伸不出黑边） */
+function fitVideoRatio(video) {
+  const apply = () => {
+    if (video.videoWidth && video.videoHeight) {
+      video.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+    }
+  };
+  video.addEventListener('loadedmetadata', apply);
+  video.addEventListener('resize', apply); // 分辨率动态变化（切换摄像头、屏幕分享）
+  apply();
+}
+
 function addLocalTile() {
   const tile = document.createElement('div');
   tile.className = 'tile local';
@@ -772,6 +784,7 @@ function addLocalTile() {
   video.muted = true;   // 本地预览静音，避免回声
   video.playsInline = true;
   video.setAttribute('playsinline', ''); // Safari / iOS
+  fitVideoRatio(video);
   if (state.localStream) video.srcObject = state.localStream;
 
   const info = document.createElement('div');
@@ -805,6 +818,7 @@ function createRemoteTile(peer) {
   video.autoplay = true;
   video.playsInline = true;
   video.setAttribute('playsinline', ''); // Safari / iOS
+  fitVideoRatio(video);
 
   const status = document.createElement('span');
   status.className = 'status connecting';
