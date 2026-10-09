@@ -375,6 +375,29 @@ input, select {
 .status.disconnected { background: var(--warn); }
 .status.failed { background: var(--danger); }
 
+/* P2P 延迟徽标（远程画面右上角）：RTT 数值，按大小着色 */
+.tile-latency {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  height: 20px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  background: rgba(0, 0, 0, .55);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums; /* 数字等宽，更新时不抖动 */
+  border-radius: 6px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.tile-latency.ok  { color: var(--ok); }
+.tile-latency.mid { color: var(--warn); }
+.tile-latency.bad { color: var(--danger); }
+
 /* ---------- 聊天区 ---------- */
 
 #chat-panel {

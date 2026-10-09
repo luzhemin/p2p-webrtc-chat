@@ -165,6 +165,7 @@ async function joinRoom() {
   roomEl.classList.remove('hidden');
   resetRoomUI();
   startCallTimer(); // 进入房间开始计通话时长
+  startLatencyStats(); // 开始统计各成员的 P2P 延迟
 
   addLocalTile();
   if (!state.localStream) {
@@ -230,6 +231,7 @@ function cleanup() {
   roomEl.classList.add('hidden');
   lobbyEl.classList.remove('hidden');
   stopCallTimer();
+  stopLatencyStats();
   closeLeaveConfirm();
   resetRoomUI();
   joinBtn.disabled = false;
@@ -822,10 +824,17 @@ function createRemoteTile(peer) {
     togglePeerAudio(peer);
   });
 
-  tile.append(video, info, muteBtn);
+  // P2P 延迟徽标（右上角）：每 2 秒从 getStats 读候选对 RTT 更新
+  const latency = document.createElement('span');
+  latency.className = 'tile-latency';
+  latency.textContent = '…';
+  latency.title = '与该成员的 P2P 往返延迟（RTT）';
+
+  tile.append(video, info, muteBtn, latency);
   tile.addEventListener('click', () => selectSpotlight(peer.id));
 
   peer.tile = tile;
+  peer.latencyEl = latency;
   updatePeerMuteBtn(peer);
   updateTileStatus(peer);
   renderSpotlight();
@@ -862,6 +871,51 @@ function updateTileStatus(peer) {
 
 function updateOnlineCount() {
   onlineCount.textContent = `👥 ${1 + state.peers.size} 人在线`;
+}
+
+/* ================= P2P 延迟统计（getStats 候选对 RTT） ================= */
+
+let latencyTimer = null;
+
+/** 从 pc.getStats() 中取当前生效候选对的往返延迟（毫秒）；无数据返回 null */
+async function readPeerRtt(pc) {
+  try {
+    const stats = await pc.getStats();
+    let best = null;
+    stats.forEach((r) => {
+      if (r.type !== 'candidate-pair' || r.state !== 'succeeded') return;
+      if (typeof r.currentRoundTripTime !== 'number') return;
+      // 优先取被提名（真正在用）的候选对
+      if (!best || (r.nominated && !best.nominated)) best = r;
+    });
+    if (!best) return null;
+    return Math.round(best.currentRoundTripTime * 1000);
+  } catch { return null; }
+}
+
+function renderLatency(peer, rtt) {
+  const el = peer.latencyEl;
+  if (!el) return;
+  if (rtt === null) { el.textContent = '…'; el.className = 'tile-latency'; return; }
+  el.textContent = rtt + 'ms';
+  el.className = 'tile-latency ' + (rtt < 80 ? 'ok' : rtt < 200 ? 'mid' : 'bad');
+}
+
+async function updateLatencies() {
+  for (const peer of state.peers.values()) {
+    if (!peer.latencyEl) continue;
+    renderLatency(peer, await readPeerRtt(peer.pc));
+  }
+}
+
+function startLatencyStats() {
+  if (latencyTimer) return;
+  updateLatencies();
+  latencyTimer = setInterval(updateLatencies, 2000);
+}
+
+function stopLatencyStats() {
+  if (latencyTimer) { clearInterval(latencyTimer); latencyTimer = null; }
 }
 
 /* ================= 通话时长计时 ================= */
