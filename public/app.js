@@ -357,6 +357,8 @@ function createPeer(remoteId, remoteName, initiator) {
     audioMuted: false,         // 本地是否关闭了 TA 的声音（仅对自己生效，不通知他人）
   };
   state.peers.set(remoteId, peer);
+  // 从单人画面进入多人：清掉对"自己"的固定放大，自动模式会放大第一个对方成员
+  if (state.spotlightId === 'local' && state.peers.size === 1) state.spotlightId = null;
 
   // 加入本地媒体轨道（开/关设备用 enabled，无需重新协商）
   if (state.localStream) {
@@ -727,8 +729,13 @@ function currentSpotlightId() {
   return firstPeer || 'local';
 }
 
-/** 点击小窗选择放大；点击舞台上的画面恢复自动模式 */
+/**
+ * 点击小窗选择放大；点击舞台上的画面恢复自动模式。
+ * 单人时点击自己保持自动模式（此时本就放大自己；若固化为"固定自己"，
+ * 之后第二个人加入时将无法自动上台放大对方）。
+ */
 function selectSpotlight(id) {
+  if (id === 'local' && state.peers.size === 0 && state.spotlightId !== 'local') return; // 单人：不固定自己，保留清除残留固定的入口
   state.spotlightId = (state.spotlightId === id) ? null : id;
   renderSpotlight();
 }
