@@ -1,9 +1,14 @@
 {
-  "name": "chat",
+  "name": "p2p-webrtc-chat",
   "version": "1.0.0",
+  "private": true,
   "description": "P2P WebRTC chat room - video and text messages over P2P, signaling only via server",
   "type": "module",
   "main": "server.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/luzhemin/p2p-webrtc-chat.git"
+  },
   "scripts": {
     "start": "node server.js",
     "daemon": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/daemon.ps1",

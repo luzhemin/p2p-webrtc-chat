@@ -66,7 +66,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1    
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1 -Remove  # 移除任务
 ```
 
-手动配置任务计划（可选）：程序 `powershell.exe`，参数 `-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\Sandisk\chat\scripts\daemon.ps1"`，触发器「登录时」并延迟 15 秒，勾选「任务失败时重启」，取消运行时长限制（需常驻）。
+手动配置任务计划（可选）：程序 `powershell.exe`，参数 `-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "<项目目录>\scripts\daemon.ps1"`，触发器「登录时」并延迟 15 秒，勾选「任务失败时重启」，取消运行时长限制（需常驻）。
 
 ## 架构
 
