@@ -27,6 +27,31 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+/* ---------------- ICE 配置（STUN 默认 + 可选 TURN 中继） ----------------
+   手机蜂窝网络多为对称 NAT/CGNAT，仅有 STUN 时 P2P 经常无法建连（表现为黑屏）。
+   设置环境变量可启用 TURN 中继兜底：
+     TURN_URLS="turn:your.turn.server:3478"   （多个用逗号/空格分隔，可含 turn:s+tcp 等）
+     TURN_USER=用户名  TURN_CREDENTIAL=密码
+   客户端通过 GET /ice-config 获取。 */
+
+function buildIceConfig() {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ];
+  const turnUrls = String(process.env.TURN_URLS || '').split(/[,;\s]+/).filter(Boolean);
+  if (turnUrls.length) {
+    const entry = { urls: turnUrls };
+    if (process.env.TURN_USER) {
+      entry.username = process.env.TURN_USER;
+      entry.credential = process.env.TURN_CREDENTIAL || '';
+    }
+    iceServers.push(entry);
+  }
+  return { iceServers };
+}
+
 /* ---------------- 静态文件服务 ---------------- */
 
 function requestHandler(req, res) {
@@ -34,6 +59,15 @@ function requestHandler(req, res) {
     try {
       let urlPath = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
       if (urlPath === '/') urlPath = '/index.html';
+      // ICE 配置接口：客户端建连前拉取（含 TURN，若已配置）
+      if (urlPath === '/ice-config') {
+        res.writeHead(200, {
+          'Content-Type': MIME['.json'],
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(buildIceConfig()));
+        return;
+      }
       // /img/* 映射到项目根目录 img/（favicon 等）
       let baseDir = PUBLIC_DIR;
       if (urlPath.startsWith('/img/')) {
@@ -98,6 +132,13 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', (ws) => {
   let me = null; // { peerId, name, roomId }
+
+  // 心跳保活：手机锁屏/切网/NAT 超时后 TCP 可能半开（收不到 FIN），
+  // 服务器若不下发 ping 就无法察觉，房间里会残留「僵尸成员」——
+  // 新加入者向僵尸发起 P2P 永远无响应，画面黑屏、在线数虚高。
+  // 定期 ping，一个周期内无 pong 则强制断开（触发 close → leave，清理房间）。
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
 
   const leave = () => {
     if (!me) return;
@@ -183,10 +224,24 @@ wss.on('connection', (ws) => {
   ws.on('error', leave);
 });
 
-// IPv6 双栈监听：'::' 同时接受 IPv4 与 IPv6 连接；环境不支持时回退 IPv4
+// 心跳定时器：每 25 秒向所有客户端发 ping；上一周期未收到 pong 的连接强制断开
+const HEARTBEAT_MS = 25_000;
+const heartbeatTimer = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch { /* 忽略 */ }
+  }
+}, HEARTBEAT_MS);
+wss.on('close', () => clearInterval(heartbeatTimer));
+
+// IPv6 双栈监听：'::' 同时接受 IPv4 与 IPv6 连接（Windows/Linux 均默认双栈）；
+// 环境不支持（IPv6 被禁用/协议栈缺失）时回退 IPv4，且只回退一次防止死循环
+let fallbackTried = false;
 server.on('error', (err) => {
-  if (err.code === 'EADDRNOTAVAIL' && HOST === '::') {
-    console.log('⚠️ 当前环境不支持 IPv6 监听（::），回退为 IPv4（0.0.0.0）…');
+  if (!fallbackTried && HOST === '::' && ['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EINVAL'].includes(err.code)) {
+    fallbackTried = true;
+    console.log('⚠️ 当前环境不支持 IPv6 双栈监听（::），回退为 IPv4（0.0.0.0）…');
     server.listen(PORT, '0.0.0.0');
   } else if (err.code === 'EADDRINUSE') {
     console.error(`❌ 端口 ${PORT} 已被占用，请检查或用环境变量 PORT 指定其他端口`);
@@ -199,8 +254,13 @@ server.on('error', (err) => {
 
 server.listen(PORT, HOST, () => {
   const stack = HOST === '::' ? 'IPv4 + IPv6 双栈' : `IPv4 (${HOST})`;
+  const hasTurn = buildIceConfig().iceServers.some((s) => {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return urls.some((u) => String(u).startsWith('turn'));
+  });
   console.log(`✅ P2P WebRTC 聊天室已启动: ${scheme}://localhost:${PORT} (${scheme.toUpperCase()})`);
   console.log(`   监听 ${stack}，端口 ${PORT}`);
+  console.log(hasTurn ? '   ICE: STUN + TURN 中继（对称 NAT/移动网络可穿透）' : '   ICE: 仅 STUN（未配置 TURN_URLS，对称 NAT 下可能无法直连）');
   console.log(`   本机 IPv6 访问: ${scheme}://[::1]:${PORT}`);
   console.log('   局域网设备访问: ' + scheme + '://<本机IP>:' + PORT + '（自签名证书首次访问选择「继续访问」）');
 });

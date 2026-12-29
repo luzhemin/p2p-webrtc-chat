@@ -519,6 +519,29 @@ input, select {
   to   { transform: scale(1);  opacity: 1; }
 }
 
+/* 自动播放被拦截时的提示：点击开启声音（解除远端视频静音） */
+#sound-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 25; /* 高于视频/头部，低于设置与离开确认弹窗（30） */
+  padding: 10px 20px;
+  border-radius: 999px;
+  border-color: var(--warn);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 14px;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
+  animation: sound-banner-pulse 1.6s ease-in-out infinite;
+}
+#sound-banner:hover { background: var(--panel-2); border-color: var(--warn); }
+@keyframes sound-banner-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .72; }
+}
+
 /* ---------------- 设备设置弹窗 ---------------- */
 
 #settings-panel {

@@ -2,8 +2,9 @@
 
 /* ================= 常量与全局状态 ================= */
 
-// 仅用公共 STUN 做 NAT 穿透；如需穿越对称型 NAT，可在此添加 TURN 服务器
-// 例如 { urls: 'turn:your.turn.server:3478', username: 'x', credential: 'y' }
+// 内置 STUN 兜底配置；实际建连优先使用服务器下发的 /ice-config
+// （服务器配置了 TURN_URLS 环境变量时会附带 TURN 中继——手机蜂窝网络
+//   多为对称 NAT/CGNAT，仅靠 STUN 经常无法直连，表现为画面黑屏）
 const RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -11,6 +12,22 @@ const RTC_CONFIG = {
     { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
+
+let activeIceConfig = RTC_CONFIG; // 当前生效的 ICE 配置（进房时从服务器刷新）
+let iceConfigPromise = null;      // 拉取结果缓存（一次页面加载只请求一次）
+
+function getIceConfig() {
+  if (!iceConfigPromise) {
+    iceConfigPromise = fetch('/ice-config', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg) => {
+        if (cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length) return cfg;
+        return RTC_CONFIG; // 服务器不可用/未配置时回退内置 STUN
+      })
+      .catch(() => RTC_CONFIG);
+  }
+  return iceConfigPromise;
+}
 
 const TYPING_INTERVAL = 1500; // 输入状态通知节流
 const TYPING_SHOW_MS = 2500;  // 输入状态显示时长
@@ -78,6 +95,7 @@ const speakerSelect = $('speaker-select');
 const speakerRow   = $('speaker-row');
 const settingsError = $('settings-error');
 const mediaRetryBtn = $('media-retry-btn');
+const soundBanner = $('sound-banner');
 
 /* ================= 工具函数 ================= */
 
@@ -144,8 +162,11 @@ async function joinRoom() {
   joinBtn.textContent = '连接中…';
 
   try {
-    // 先获取媒体（失败不阻塞进入，可稍后重试或纯文字聊天）
+    // 先获取媒体（失败不阻塞进入，可稍后重试或纯文字聊天）；
+    // ICE 配置与媒体获取并行拉取（获取摄像头可能因权限弹窗耗时较久）
+    const iceCfgPromise = getIceConfig();
     await acquireMedia();
+    activeIceConfig = await iceCfgPromise;
     await connectSignaling(roomId, name);
   } catch (err) {
     lobbyError.textContent = '无法连接服务器：' + err.message;
@@ -169,7 +190,12 @@ async function joinRoom() {
 
   addLocalTile();
   if (!state.localStream) {
-    addSystemMessage('⚠️ 未能获取摄像头/麦克风，当前为纯文字模式（点工具栏「⚙️ 设备设置」或「↻」重试）');
+    // Android Chrome / Edge 等现代浏览器严格要求 HTTPS 安全上下文才暴露摄像头/麦克风
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      addSystemMessage('⚠️ 当前页面不是 HTTPS 安全上下文，浏览器禁止使用摄像头/麦克风，已进入纯文字模式；请改用 https:// 地址访问');
+    } else {
+      addSystemMessage('⚠️ 未能获取摄像头/麦克风，当前为纯文字模式（点工具栏「⚙️ 设备设置」或「↻」重试）');
+    }
     mediaRetryBtnShow();
   }
   // 房间 + 昵称写入链接，方便保存为书签
@@ -227,6 +253,7 @@ function cleanup() {
   outboxNoticeShown = false;
   if (outboxTimer) { clearInterval(outboxTimer); outboxTimer = null; }
   state.localVideo = null;
+  hideSoundBanner();
 
   roomEl.classList.add('hidden');
   lobbyEl.classList.remove('hidden');
@@ -314,7 +341,8 @@ function handleServerMessage(msg) {
       break;
     }
     case 'signal':
-      handleSignal(msg.from, msg.data).catch((err) => console.error('处理信令失败:', err));
+      // 处理已排入该 peer 的串行队列，异常在队列内捕获，无需在此再挂 catch
+      handleSignal(msg.from, msg.data);
       break;
     case 'error':
       addSystemMessage('⚠️ ' + (msg.message || '服务器错误'));
@@ -343,7 +371,7 @@ function sendSignal(to, data) {
 function createPeer(remoteId, remoteName, initiator) {
   if (state.peers.has(remoteId)) return state.peers.get(remoteId);
 
-  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const pc = new RTCPeerConnection(activeIceConfig);
   const peer = {
     id: remoteId,
     pc,
@@ -355,6 +383,9 @@ function createPeer(remoteId, remoteName, initiator) {
     stream: new MediaStream(), // 该成员的远端媒体流
     tile: null,
     audioMuted: false,         // 本地是否关闭了 TA 的声音（仅对自己生效，不通知他人）
+    queue: Promise.resolve(),  // 信令处理串行队列：SDP/ICE 操作逐一执行，杜绝并发竞态
+    createdAt: Date.now(),     // 建连开始时间（用于「连接卡住」超时提示）
+    stallHinted: false,        // 是否已提示过连接卡住（避免重复刷屏）
   };
   state.peers.set(remoteId, peer);
   // 从单人画面进入多人：清掉对"自己"的固定放大，自动模式会放大第一个对方成员
@@ -367,17 +398,24 @@ function createPeer(remoteId, remoteName, initiator) {
     }
   }
 
-  // 需要重新协商时（如新增轨道），自动生成并发送描述
-  pc.onnegotiationneeded = async () => {
-    try {
-      peer.makingOffer = true;
-      await pc.setLocalDescription();
-      sendSignal(remoteId, { description: pc.localDescription.toJSON() });
-    } catch (err) {
-      console.error('协商失败:', err);
-    } finally {
-      peer.makingOffer = false;
-    }
+  // 需要重新协商时（如新增轨道），自动生成并发送 offer。
+  // 重要：offer 的生成必须进入与「处理远端信令」相同的串行队列——
+  // setLocalDescription / setRemoteDescription 并发调用会抛 InvalidStateError，
+  // 导致 offer 被丢弃、双方永远收不到对方描述而卡在黑屏（旧版 bug 根因之一）。
+  pc.onnegotiationneeded = () => {
+    peer.makingOffer = true; // 同步置位：远端 offer 到达时据此判断冲突（glare）
+    peer.queue = peer.queue.then(async () => {
+      try {
+        if (pc.signalingState !== 'stable') return; // 远端描述仍在队列中处理，本轮跳过
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendSignal(remoteId, { description: pc.localDescription.toJSON() });
+      } catch (err) {
+        console.error('协商失败:', err);
+      } finally {
+        peer.makingOffer = false;
+      }
+    });
   };
 
   // ICE 候选通过信令通道转发给对方
@@ -424,9 +462,21 @@ function createPeer(remoteId, remoteName, initiator) {
   return peer;
 }
 
-async function handleSignal(from, data) {
+/**
+ * 信令入口：把该 peer 的所有 SDP/ICE 操作排入串行队列逐一执行。
+ * 旧版直接异步处理，双方同时发 offer（glare）时 setLocal/setRemoteDescription
+ * 会并发互踢，异常被 catch 后远端描述被静默丢弃 → ICE 永不检查 → 永久黑屏，
+ * 刷新重排时序后偶尔又能连上（「刷好几遍才好」的根因之一）。
+ */
+function handleSignal(from, data) {
   const peer = state.peers.get(from);
   if (!peer || !data) return;
+  peer.queue = peer.queue
+    .then(() => processSignal(peer, data))
+    .catch((err) => console.warn('处理信令失败:', err));
+}
+
+async function processSignal(peer, data) {
   const { pc } = peer;
 
   if (data.description) {
@@ -447,8 +497,10 @@ async function handleSignal(from, data) {
     await pc.setRemoteDescription(desc);
 
     if (desc.type === 'offer') {
-      await pc.setLocalDescription();
-      sendSignal(from, { description: pc.localDescription.toJSON() });
+      // 显式 createAnswer（不依赖 setLocalDescription() 无参调用的新规范行为，兼容性更好）
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendSignal(peer.id, { description: pc.localDescription.toJSON() });
     }
     return;
   }
@@ -810,6 +862,7 @@ function createRemoteTile(peer) {
 
   const video = document.createElement('video');
   video.autoplay = true;
+  video.muted = true;   // 先静音：手机浏览器拦截带声音视频的自动播放，静音播放保证画面先出来
   video.playsInline = true;
   video.setAttribute('playsinline', ''); // Safari / iOS
 
@@ -847,13 +900,89 @@ function createRemoteTile(peer) {
   renderSpotlight();
 }
 
+/**
+ * 挂载远端流并播放。
+ * 策略：进入房间即尝试「带声音」播放——点按钮进房本身就是用户手势，
+ * 浏览器（Chrome/Edge/Android 等）通常直接放行，无需再点一次；
+ * 仅当被自动播放策略拦截（如无手势的书签链接自动进房、iOS 要求在
+ * 手势处理器内调用 play()）时，才立刻退回静音播放保证画面可见，
+ * 并显示「点击开启声音」横幅，用户触摸页面任意处后由 unlockSound() 恢复。
+ */
 function attachRemoteTile(peer) {
   if (!peer.tile) createRemoteTile(peer);
   const video = peer.tile.querySelector('video');
-  if (video.srcObject !== peer.stream) video.srcObject = peer.stream;
-  // 自动播放可能被浏览器拦截（尤其 iOS Safari），失败时忽略，用户点击页面后恢复
-  video.play().catch(() => { /* 忽略 */ });
+  // 仅当流对象或轨道数变化时才重新赋值 srcObject：
+  // 部分 iOS/Safari 版本对「赋值后追加的轨道」不渲染（黑屏），需要重挂刷新；
+  // 但无谓的重赋值会打断正在进行的 play()（abort），因此加了判断。
+  const trackCount = peer.stream.getTracks().length;
+  if (video.srcObject !== peer.stream || peer.attachedTrackCount !== trackCount) {
+    video.srcObject = peer.stream;
+    peer.attachedTrackCount = trackCount;
+  }
+  playRemoteVideo(peer);
 }
+
+/** 尝试带声音播放远端视频；仅当真正被自动播放策略拦截时才降级静音并提示 */
+function playRemoteVideo(peer, attempt = 0) {
+  const video = peer.tile && peer.tile.querySelector('video');
+  if (!video) return;
+  // 之前已被拦截且尚未解锁 → 直接静音，避免重复触发一次注定失败的 play()
+  const blockedBefore = !soundUnlocked && !soundBanner.classList.contains('hidden');
+  video.muted = peer.audioMuted || blockedBefore;
+  const p = video.play();
+  if (!p || !p.catch) return;
+  p.catch((err) => {
+    // 被新的流加载/赋值打断（AbortError）不是自动播放拦截，重试播放即可，
+    // 切勿降级静音或弹横幅（否则 Edge 上双轨道先后到达时会误报“被拦截”）
+    if (err && err.name === 'AbortError') {
+      if (attempt < 3) playRemoteVideo(peer, attempt + 1);
+      return;
+    }
+    if (video.muted) return; // 静音播放也失败（如连接已断开），无能为力
+    // 真正的自动播放拦截（如 NotAllowedError）→ 先静音把画面放出来，并提示点击开启声音
+    video.muted = true;
+    video.play().catch(() => { /* 忽略 */ });
+    showSoundBanner();
+  });
+}
+
+/* ---- 声音解锁：用户手势后恢复远端声音 ---- */
+
+let soundUnlocked = false; // 本次页面加载中是否已有用户手势
+
+function showSoundBanner() { soundBanner.classList.remove('hidden'); }
+function hideSoundBanner() { soundBanner.classList.add('hidden'); }
+
+function unlockSound() {
+  // 尚无手势，或横幅仍在（说明上次解锁后播放仍被拦截）时才需要处理
+  const needRetry = !soundUnlocked || !soundBanner.classList.contains('hidden');
+  if (!needRetry) return;
+  soundUnlocked = true;
+  hideSoundBanner();
+  for (const peer of state.peers.values()) {
+    const video = peer.tile && peer.tile.querySelector('video');
+    if (!video) continue;
+    // 在手势事件处理器内调用 play()：iOS/Safari 据此放行带声音播放
+    video.muted = peer.audioMuted;
+    const p = video.play();
+    if (p && p.catch) {
+      p.catch((err) => {
+        if (err && err.name === 'AbortError') return; // 被打断不算拦截，交给 attachRemoteTile 重试
+        // 仍被拦截 → 恢复静音播放并保留横幅，等下一次手势重试
+        if (!peer.audioMuted) {
+          video.muted = true;
+          video.play().catch(() => { /* 忽略 */ });
+          showSoundBanner();
+        }
+      });
+    }
+  }
+}
+
+// 捕获阶段监听任意交互：触摸/点击/按键即视为用户手势，允许浏览器放行带声音播放
+document.addEventListener('pointerdown', unlockSound, true);
+document.addEventListener('touchend', unlockSound, true); // 老 iOS 无 Pointer Events 时兜底
+document.addEventListener('keydown', unlockSound, true);
 
 const STATE_CLASS = {
   connected: 'connected',
@@ -884,10 +1013,11 @@ function updateOnlineCount() {
 
 let latencyTimer = null;
 
-/** 从 pc.getStats() 中取当前生效候选对的往返延迟（毫秒）；无数据返回 null */
-async function readPeerRtt(pc) {
+/** 从 pc.getStats() 读取当前生效候选对：RTT（毫秒）+ 实际连接路径（IPv4/IPv6、直连/中继、候选类型） */
+async function readPeerStats(pc) {
   try {
     const stats = await pc.getStats();
+    const getById = (id) => (id && stats.get ? stats.get(id) : null);
     let best = null;
     stats.forEach((r) => {
       if (r.type !== 'candidate-pair' || r.state !== 'succeeded') return;
@@ -896,22 +1026,54 @@ async function readPeerRtt(pc) {
       if (!best || (r.nominated && !best.nominated)) best = r;
     });
     if (!best) return null;
-    return Math.round(best.currentRoundTripTime * 1000);
+
+    const local = getById(best.localCandidateId);
+    const remote = getById(best.remoteCandidateId);
+    const addrOf = (c) => (c && (c.address || c.ip)) || '';
+    const sample = addrOf(remote) || addrOf(local);
+    return {
+      rtt: Math.round(best.currentRoundTripTime * 1000),
+      family: sample.includes(':') ? 'IPv6' : 'IPv4',
+      localType: (local && local.candidateType) || '?',
+      remoteType: (remote && remote.candidateType) || '?',
+      protocol: String((local && local.protocol) || (remote && remote.protocol) || '').toUpperCase(),
+      relay: (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay'),
+    };
   } catch { return null; }
 }
 
-function renderLatency(peer, rtt) {
+function renderLatency(peer, info) {
   const el = peer.latencyEl;
   if (!el) return;
-  if (rtt === null) { el.textContent = '…'; el.className = 'tile-latency'; return; }
+  if (!info) {
+    el.textContent = '…';
+    el.className = 'tile-latency';
+    el.title = '与该成员的 P2P 往返延迟（RTT）';
+    return;
+  }
+  const { rtt } = info;
   el.textContent = rtt + 'ms';
   el.className = 'tile-latency ' + (rtt < 80 ? 'ok' : rtt < 200 ? 'mid' : 'bad');
+  // tooltip 显示实际路径：IPv4/IPv6 + 直连/中继 + 候选类型（host 本机 / srflx 公网映射 / relay 中继）
+  const path = `${info.family} ${info.relay ? '中继' : '直连'} · ${info.localType} ↔ ${info.remoteType}` +
+    (info.protocol ? ` · ${info.protocol}` : '');
+  el.title = `与该成员的 P2P 往返延迟（RTT）· 路径：${path}`;
 }
+
+/** 直连超过该时长仍未建立时，提示一次可能原因（帮助定位网络受限） */
+const STALL_HINT_MS = 15000;
 
 async function updateLatencies() {
   for (const peer of state.peers.values()) {
     if (!peer.latencyEl) continue;
-    renderLatency(peer, await readPeerRtt(peer.pc));
+    renderLatency(peer, await readPeerStats(peer.pc));
+    // 连接卡住提示：15 秒仍未连上 → 告知可能原因，每个成员只提示一次
+    const cs = peer.pc.connectionState;
+    if (!peer.stallHinted && cs !== 'connected' && cs !== 'completed' &&
+        Date.now() - peer.createdAt > STALL_HINT_MS) {
+      peer.stallHinted = true;
+      addSystemMessage(`⚠️ 与 ${peer.name} 的直连尚未建立（${cs}），可能是双方网络/防火墙限制，画面暂不可用；可尝试切换网络（如 Wi-Fi ↔ 流量）后重新进入房间`);
+    }
   }
 }
 
@@ -1079,7 +1241,7 @@ function updateSelfMuteBtn() {
 function togglePeerAudio(peer) {
   peer.audioMuted = !peer.audioMuted;
   const video = peer.tile && peer.tile.querySelector('video');
-  if (video) video.muted = peer.audioMuted;
+  if (video) video.muted = peer.audioMuted || !soundUnlocked;
   updatePeerMuteBtn(peer);
 }
 
