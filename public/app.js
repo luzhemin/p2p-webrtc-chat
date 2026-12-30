@@ -14,17 +14,30 @@ const RTC_CONFIG = {
 };
 
 let activeIceConfig = RTC_CONFIG; // 当前生效的 ICE 配置（进房时从服务器刷新）
-let iceConfigPromise = null;      // 拉取结果缓存（一次页面加载只请求一次）
+let iceConfigPromise = null;      // 拉取结果缓存（成功时一次页面加载只请求一次）
+let iceConfigStatus = 'unknown';  // 'ok' | 'invalid' | 'error'：失败时用于在房间内明确提示
 
 function getIceConfig() {
   if (!iceConfigPromise) {
     iceConfigPromise = fetch('/ice-config', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((cfg) => {
-        if (cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length) return cfg;
-        return RTC_CONFIG; // 服务器不可用/未配置时回退内置 STUN
+      .then((r) => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
       })
-      .catch(() => RTC_CONFIG);
+      .then((cfg) => {
+        if (cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length) {
+          iceConfigStatus = 'ok';
+          return cfg;
+        }
+        throw new Error('iceServers 为空');
+      })
+      .catch((err) => {
+        // 失败不缓存：下次进入房间会重试（服务端可能刚重启）
+        console.warn('获取 /ice-config 失败，回退内置 STUN:', err);
+        iceConfigPromise = null;
+        iceConfigStatus = 'error';
+        return RTC_CONFIG;
+      });
   }
   return iceConfigPromise;
 }
@@ -48,6 +61,10 @@ const state = {
   deviceInfos: { cameras: [], mics: [], speakers: [] },
   lastTypingSent: 0,
   joined: false,
+  closing: false,          // 正在主动离开房间（避免触发断线重连）
+  reconnecting: false,     // 信令断线后是否处于自动重连流程
+  reconnectAttempts: 0,
+  reconnectTimer: null,
 };
 
 const seenIds = new Set(); // 收到的聊天消息 ID，去重（通道冗余时防重复显示）
@@ -161,6 +178,11 @@ async function joinRoom() {
   joinBtn.disabled = true;
   joinBtn.textContent = '连接中…';
 
+  state.closing = false;
+  state.reconnecting = false;
+  state.reconnectAttempts = 0;
+  if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+
   try {
     // 先获取媒体（失败不阻塞进入，可稍后重试或纯文字聊天）；
     // ICE 配置与媒体获取并行拉取（获取摄像头可能因权限弹窗耗时较久）
@@ -182,6 +204,10 @@ async function joinRoom() {
   roomLabel.textContent = roomId;
   updateOnlineCount();
 
+  // 按钮状态复位（之前成功后仍停留在「连接中…」）
+  joinBtn.disabled = false;
+  joinBtn.textContent = '进入房间';
+
   lobbyEl.classList.add('hidden');
   roomEl.classList.remove('hidden');
   resetRoomUI();
@@ -189,6 +215,9 @@ async function joinRoom() {
   startLatencyStats(); // 开始统计各成员的 P2P 延迟
 
   addLocalTile();
+  if (iceConfigStatus === 'error') {
+    addSystemMessage('⚠️ 获取服务器 ICE 配置失败（/ice-config 无响应或返回错误），已回退内置 STUN；若服务器配置了 TURN 中继，对称 NAT/移动网络下可能无法直连');
+  }
   if (!state.localStream) {
     // Android Chrome / Edge 等现代浏览器严格要求 HTTPS 安全上下文才暴露摄像头/麦克风
     if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -216,8 +245,12 @@ function leaveRoom() {
 }
 
 function cleanup() {
+  state.closing = true;
   state.joined = false;
-  for (const peerId of [...state.peers.keys()]) removePeer(peerId);
+  state.reconnecting = false;
+  state.reconnectAttempts = 0;
+  if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+  for (const peerId of [...state.peers.keys()]) removePeer(peerId, { silent: true });
 
   if (state.screenTrack) { try { state.screenTrack.stop(); } catch { /* 忽略 */ } }
   state.screenTrack = null;
@@ -228,8 +261,9 @@ function cleanup() {
     state.localStream = null;
   }
 
-  try { if (state.ws) state.ws.close(); } catch { /* 忽略 */ }
+  const oldWs = state.ws;
   state.ws = null;
+  try { if (oldWs) oldWs.close(); } catch { /* 忽略 */ }
   state.myId = null;
   state.room = '';
 
@@ -251,6 +285,8 @@ function cleanup() {
   seenIds.clear();
   outbox = [];
   outboxNoticeShown = false;
+  outboxDropped = 0;
+  outboxStuckWarned = false;
   if (outboxTimer) { clearInterval(outboxTimer); outboxTimer = null; }
   state.localVideo = null;
   hideSoundBanner();
@@ -264,6 +300,7 @@ function cleanup() {
   joinBtn.disabled = false;
   joinBtn.textContent = '进入房间';
   history.replaceState(null, '', location.pathname);
+  state.closing = false;
 }
 
 function resetRoomUI() {
@@ -283,54 +320,148 @@ function resetRoomUI() {
   closeSettings();
 }
 
-function onSignalingLost() {
-  if (!state.joined) return;
-  addSystemMessage('❌ 与信令服务器的连接已断开，正在退出房间…');
-  setTimeout(() => { if (state.joined) cleanup(); }, 1500);
-}
-
 /* ================= 信令 ================= */
 
-function connectSignaling(roomId, name) {
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 15000;
+
+/**
+ * 打开信令 WebSocket 并发送 join，收到 joined 后 resolve(joinedMsg)。
+ * 连接建好后的意外断开由 onclose 交给自动重连流程处理。
+ */
+function openSignalingSocket(roomId, name) {
   return new Promise((resolve, reject) => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    let ws;
+    try {
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+    } catch (err) {
+      reject(err);
+      return;
+    }
     state.ws = ws;
     let settled = false;
 
     ws.onopen = () => {
+      if (ws !== state.ws) return;
       ws.send(JSON.stringify({ type: 'join', room: roomId, name }));
     };
 
     ws.onmessage = (ev) => {
+      if (ws !== state.ws) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'joined' && !settled) {
         settled = true;
         state.myId = msg.peerId;
-        // 网状建连：主动向房间内每个已有成员发起 P2P 连接
-        for (const p of msg.peers) createPeer(p.peerId, p.name, true);
-        resolve();
-      } else {
+        resolve(msg);
+      } else if (settled) {
         handleServerMessage(msg);
       }
     };
 
-    ws.onerror = () => { if (!settled) reject(new Error('WebSocket 连接失败')); };
+    ws.onerror = () => {
+      if (settled) return;
+      settled = true;
+      if (state.ws === ws) state.ws = null;
+      try { ws.close(); } catch { /* 忽略 */ }
+      reject(new Error('WebSocket 连接失败'));
+    };
+
     ws.onclose = () => {
-      if (!settled) reject(new Error('连接已关闭'));
-      else onSignalingLost();
+      if (ws !== state.ws) return; // 旧连接/主动关闭的残留事件
+      state.ws = null;
+      if (!settled) {
+        settled = true;
+        reject(new Error('连接已关闭'));
+        return;
+      }
+      if (!state.joined || state.closing) return;
+      onSignalingLost();
     };
   });
 }
 
+function applyJoinedPeers(msg) {
+  // 网状建连：新加入方（本端）向房间内每个已有成员发起 P2P 连接
+  for (const p of msg.peers || []) {
+    if (p && p.peerId && p.peerId !== state.myId) {
+      createPeer(p.peerId, p.name || '匿名', true);
+    }
+  }
+  updateOnlineCount();
+}
+
+function connectSignaling(roomId, name) {
+  return openSignalingSocket(roomId, name).then((msg) => {
+    applyJoinedPeers(msg);
+  });
+}
+
+function onSignalingLost() {
+  if (!state.joined || state.closing || state.reconnecting) return;
+  state.reconnecting = true;
+  state.reconnectAttempts = 0;
+  // 信令重连后服务器会分配新的 peerId，旧的 P2P 连接对应旧 peerId，先清理
+  for (const peerId of [...state.peers.keys()]) removePeer(peerId, { silent: true });
+  state.myId = null;
+  updateOnlineCount();
+  addSystemMessage('🔄 与信令服务器的连接已断开，正在自动重连…');
+  scheduleReconnect();
+}
+
+function scheduleReconnect() {
+  if (!state.joined || state.closing) { state.reconnecting = false; return; }
+  if (state.reconnectTimer) return;
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, state.reconnectAttempts));
+  const delay = Math.round(base * (0.85 + Math.random() * 0.3)); // 少量抖动，避免同时重连
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    attemptReconnect();
+  }, delay);
+}
+
+async function attemptReconnect() {
+  if (!state.joined || state.closing) { state.reconnecting = false; return; }
+  state.reconnectAttempts++;
+  try {
+    const msg = await openSignalingSocket(state.room, state.myName);
+    if (!state.joined || state.closing) {
+      // 重连期间用户主动离开
+      const ws = state.ws;
+      state.ws = null;
+      try { if (ws) ws.close(); } catch { /* 忽略 */ }
+      return;
+    }
+    state.reconnecting = false;
+    state.reconnectAttempts = 0;
+    applyJoinedPeers(msg);
+    addSystemMessage('✅ 信令连接已恢复');
+  } catch (err) {
+    if (!state.joined || state.closing) { state.reconnecting = false; return; }
+    if ([2, 4, 7, 10].includes(state.reconnectAttempts)) {
+      addSystemMessage(`⚠️ 信令重连失败（已尝试 ${state.reconnectAttempts} 次），继续重试…`);
+    }
+    scheduleReconnect();
+  }
+}
+
 function handleServerMessage(msg) {
   switch (msg.type) {
-    case 'peer-joined':
-      createPeer(msg.peerId, msg.name, false);
-      addSystemMessage(`👋 ${msg.name} 加入了房间`);
+    case 'peer-joined': {
+      const existed = state.peers.has(msg.peerId);
+      const peer = createPeer(msg.peerId, msg.name, false);
+      if (peer && !existed) {
+        addSystemMessage(`👋 ${msg.name} 加入了房间`);
+      } else if (peer) {
+        // 重复的 peer-joined：只更新昵称，不重复提示「加入了房间」
+        peer.name = msg.name || peer.name;
+        const nameEl = peer.tile && peer.tile.querySelector('.tile-name');
+        if (nameEl) nameEl.textContent = peer.name;
+      }
       updateOnlineCount();
       break;
+    }
     case 'peer-left': {
       const peer = state.peers.get(msg.peerId);
       if (peer) {
@@ -354,158 +485,496 @@ function handleServerMessage(msg) {
 
 function sendSignal(to, data) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify({ type: 'signal', to, data }));
+    try {
+      state.ws.send(JSON.stringify({ type: 'signal', to, data }));
+    } catch (err) {
+      console.warn('发送信令失败:', err);
+    }
   }
 }
 
-/* ================= P2P 连接（完美协商） ================= */
+/* ================= P2P 连接（无初始 glare 的协商状态机） ================= */
+
+const NEGOTIATION_DEBOUNCE_MS = 50;   // 合并同一轮多次 addTrack 触发的协商事件
+const MIN_OFFER_INTERVAL_MS = 250;    // 两轮 offer 最小间隔
+const OFFER_TIMEOUT_MS = 10000;       // 发出 offer 后等待 answer 的超时
+const OFFER_WINDOW_MS = 10000;        // 频控窗口
+const MAX_OFFERS_PER_WINDOW = 6;      // 窗口内最多 offer 数（防无限 offer/answer 循环）
+const OFFER_LOOP_COOLDOWN_MS = 5000;  // 触发频控后的冷却时间
+const ICE_RESTART_MIN_MS = 6000;      // restartIce 节流
+const ICE_DISCONNECT_GRACE_MS = 5000; // disconnected 持续多久后才重启 ICE
+const REBUILD_WINDOW_MS = 30000;      // 重建连接频控窗口
+const MAX_REBUILDS_PER_WINDOW = 3;
+
+/** 远端 SDP 中是否包含 DataChannel 的 m=application 段 */
+function sdpHasApplication(pc) {
+  const sdp = pc && pc.remoteDescription && pc.remoteDescription.sdp;
+  return /(?:^|\r?\n)m=application\s/.test(sdp || '');
+}
+
+/** 加入本地媒体轨道；responder 在收到首个 offer 前暂缓加轨，避免主动触发 offer 造成 glare */
+function addLocalTracksToPeer(peer, { createRecvonly = false } = {}) {
+  const pc = peer.pc;
+  if (!pc || peer.closed) return;
+  if (!peer.initiator && !peer.initialRemoteOfferReceived) return;
+  const tracks = state.localStream ? state.localStream.getTracks() : [];
+  for (const track of tracks) {
+    if (pc.getSenders().some((s) => s.track === track)) continue;
+    try { pc.addTrack(track, state.localStream); } catch { /* 忽略 */ }
+  }
+  if (createRecvonly) {
+    // 发起方即便没有本地媒体也声明 audio/video m-line，应答方的本地媒体才能在 answer 中直接回传
+    for (const kind of ['audio', 'video']) {
+      if (tracks.some((t) => t.kind === kind)) continue;
+      try { pc.addTransceiver(kind, { direction: 'recvonly' }); } catch { /* 忽略 */ }
+    }
+  }
+}
+
+/** 把单个新轨道加入某 peer（如媒体重试/切设备）；等待首轮协商的 responder 延迟到 answer 时统一加入 */
+function addTrackToPeer(peer, track, stream) {
+  if (!peer || peer.closed || !peer.pc) return;
+  if (!peer.initiator && !peer.initialRemoteOfferReceived) return;
+  if (peer.pc.getSenders().some((s) => s.track === track)) return;
+  try { peer.pc.addTrack(track, stream || state.localStream || new MediaStream()); } catch { /* 忽略 */ }
+}
+
+function clearOfferTimeout(peer) {
+  if (peer.offerTimeoutTimer) {
+    clearTimeout(peer.offerTimeoutTimer);
+    peer.offerTimeoutTimer = null;
+  }
+}
+
+function enqueuePeer(peer, fn) {
+  peer.queue = peer.queue
+    .then(fn)
+    .catch((err) => { if (!peer.closed) console.warn('P2P 操作失败:', err); });
+  return peer.queue;
+}
+
+function scheduleNegotiation(peer, delay = NEGOTIATION_DEBOUNCE_MS) {
+  if (peer.closed) return;
+  peer.negotiationWanted = true;
+  if (peer.negotiationScheduled) return;
+  peer.negotiationScheduled = true;
+  peer.negotiationTimer = setTimeout(() => {
+    peer.negotiationTimer = null;
+    peer.negotiationScheduled = false;
+    enqueuePeer(peer, () => runNegotiation(peer));
+  }, Math.max(0, delay));
+}
+
+/** 当前处于 stable 且有待处理的协商请求时立即补发（而不是丢弃） */
+function kickNegotiation(peer) {
+  if (peer.closed || !peer.pc) return;
+  if (peer.negotiationWanted && peer.pc.signalingState === 'stable') {
+    scheduleNegotiation(peer, 0);
+  }
+}
+
+function armOfferTimeout(peer, seq) {
+  clearOfferTimeout(peer);
+  peer.offerTimeoutTimer = setTimeout(() => {
+    peer.offerTimeoutTimer = null;
+    if (peer.closed || !peer.pc) return;
+    if (peer.pendingOfferSeq !== seq || peer.pc.signalingState !== 'have-local-offer') return;
+    enqueuePeer(peer, async () => {
+      if (peer.closed || !peer.pc) return;
+      const pc = peer.pc;
+      if (peer.pendingOfferSeq !== seq || pc.signalingState !== 'have-local-offer') return;
+      peer.negotiationFailures++;
+      console.warn(`与 ${peer.name} 的协商超时（${OFFER_TIMEOUT_MS}ms 未收到 answer），回滚并重试`);
+      try { await pc.setLocalDescription({ type: 'rollback' }); } catch { /* 忽略 */ }
+      peer.makingOffer = false;
+      if (peer.negotiationFailures >= 3 && !peer.negotiationTimedOutHinted) {
+        peer.negotiationTimedOutHinted = true;
+        addSystemMessage(`⚠️ 与 ${peer.name} 的协商多次超时，正在自动重试；若持续失败请尝试重新进入房间`);
+      }
+      const delay = Math.min(8000, 500 * Math.pow(2, Math.min(peer.negotiationFailures, 4)));
+      peer.backoffUntil = Date.now() + delay;
+      scheduleNegotiation(peer, delay);
+    });
+  }, OFFER_TIMEOUT_MS);
+}
+
+async function runNegotiation(peer) {
+  if (peer.closed || !peer.pc) return;
+  if (!peer.negotiationWanted) return;
+  // 初始协商固定由新加入方发起；老成员等收到 offer 后在 answer 中回传本地媒体
+  if (!peer.initiator && !peer.initialRemoteOfferReceived) return;
+
+  const pc = peer.pc;
+  if (pc.signalingState !== 'stable') return; // 保留 negotiationWanted，等回到 stable 后由 kickNegotiation 补发
+
+  const now = Date.now();
+  if (now < peer.backoffUntil) {
+    scheduleNegotiation(peer, peer.backoffUntil - now);
+    return;
+  }
+  if (peer.lastOfferAt && now - peer.lastOfferAt < MIN_OFFER_INTERVAL_MS) {
+    scheduleNegotiation(peer, MIN_OFFER_INTERVAL_MS - (now - peer.lastOfferAt));
+    return;
+  }
+  peer.offerTimestamps = peer.offerTimestamps.filter((t) => now - t < OFFER_WINDOW_MS);
+  if (peer.offerTimestamps.length >= MAX_OFFERS_PER_WINDOW) {
+    peer.backoffUntil = now + OFFER_LOOP_COOLDOWN_MS;
+    if (!peer.loopHinted) {
+      peer.loopHinted = true;
+      addSystemMessage(`⚠️ 与 ${peer.name} 的协商过于频繁，已暂停 ${OFFER_LOOP_COOLDOWN_MS / 1000} 秒后重试（已阻止无限 offer/answer 循环）`);
+    }
+    scheduleNegotiation(peer, OFFER_LOOP_COOLDOWN_MS);
+    return;
+  }
+
+  peer.negotiationWanted = false;
+  peer.makingOffer = true;
+  try {
+    const offer = await pc.createOffer();
+    if (peer.closed || peer.pc !== pc) { peer.makingOffer = false; return; }
+    if (pc.signalingState !== 'stable') {
+      // await 期间远端描述已到达：放回待协商标记，稍后在 stable 后补发
+      peer.negotiationWanted = true;
+      peer.makingOffer = false;
+      return;
+    }
+    await pc.setLocalDescription(offer);
+    if (peer.closed || peer.pc !== pc) return;
+    peer.makingOffer = false;
+    const sentAt = Date.now();
+    peer.lastOfferAt = sentAt;
+    peer.offerTimestamps.push(sentAt);
+    const seq = ++peer.offerSeq;
+    peer.pendingOfferSeq = seq;
+    armOfferTimeout(peer, seq);
+    sendSignal(peer.id, { description: pc.localDescription.toJSON() });
+  } catch (err) {
+    peer.makingOffer = false;
+    if (peer.closed) return;
+    console.warn('协商失败:', err);
+    peer.negotiationFailures++;
+    const delay = Math.min(8000, 500 * Math.pow(2, Math.min(peer.negotiationFailures, 4)));
+    peer.backoffUntil = Date.now() + delay;
+    scheduleNegotiation(peer, delay);
+  }
+}
 
 /**
- * 创建与远端成员的 P2P 连接。
- * 使用完美协商（Perfect Negotiation）模式：
- * 以 peerId 固定划分 polite / impolite 角色，自动处理双方同时发起协商的冲突。
- * @param {string} remoteId  对方 peerId
- * @param {string} remoteName 对方昵称
- * @param {boolean} initiator 是否由本端创建聊天数据通道（新人加入方为 true）
+ * 创建一个 peer 对象并建立首条 RTCPeerConnection。
+ * initiator=true（新加入方）：创建 DataChannel、本地轨道/recvonly m-line，并作为首轮唯一 offerer。
+ * initiator=false（原房间成员）：不主动 offer；收到首个 offer 时再把本地媒体加入 answer，
+ * 从源头消除初始 glare（Chromium 回滚带 DataChannel 的 offer 后 m=application 段会消失，
+ * 进而导致 answer 后反复触发 negotiationneeded 的无限 offer/answer 循环）。
  */
 function createPeer(remoteId, remoteName, initiator) {
   if (state.peers.has(remoteId)) return state.peers.get(remoteId);
 
-  const pc = new RTCPeerConnection(activeIceConfig);
   const peer = {
     id: remoteId,
-    pc,
+    pc: null,
     name: remoteName,
+    initiator: !!initiator,
     polite: state.myId < remoteId,
     makingOffer: false,
     ignoreOffer: false,
+    negotiationWanted: false,
+    negotiationScheduled: false,
+    negotiationTimer: null,
+    negotiationFailures: 0,
+    negotiationTimedOutHinted: false,
+    backoffUntil: 0,
+    lastOfferAt: 0,
+    offerTimestamps: [],
+    offerSeq: 0,
+    pendingOfferSeq: 0,
+    offerTimeoutTimer: null,
+    loopHinted: false,
     channels: [],              // 与该成员之间的聊天数据通道（可能有冗余）
     stream: new MediaStream(), // 该成员的远端媒体流
     tile: null,
     audioMuted: false,         // 本地是否关闭了 TA 的声音（仅对自己生效，不通知他人）
     queue: Promise.resolve(),  // 信令处理串行队列：SDP/ICE 操作逐一执行，杜绝并发竞态
     createdAt: Date.now(),     // 建连开始时间（用于「连接卡住」超时提示）
-    stallHinted: false,        // 是否已提示过连接卡住（避免重复刷屏）
+    stallHinted: false,        // 是否已提示过首次建连卡住
+    dropHinted: false,         // 是否已提示过连接中断
+    everConnected: false,
+    disconnectedAt: 0,
+    lastIceRestartAt: 0,
+    restartCount: 0,
+    initialRemoteOfferReceived: false,
+    remoteCandidates: [],      // 远端描述就绪前到达的候选，稍后按序补加
+    rebuildTimes: [],
+    rebuildTimer: null,
+    rebuildPending: false,
+    rebuildWarned: false,
+    closed: false,
   };
   state.peers.set(remoteId, peer);
   // 从单人画面进入多人：清掉对"自己"的固定放大，自动模式会放大第一个对方成员
   if (state.spotlightId === 'local' && state.peers.size === 1) state.spotlightId = null;
 
-  // 加入本地媒体轨道（开/关设备用 enabled，无需重新协商）
-  if (state.localStream) {
-    for (const track of state.localStream.getTracks()) {
-      try { pc.addTrack(track, state.localStream); } catch { /* 忽略 */ }
-    }
-  }
+  setupPeerConnection(peer);
+  createRemoteTile(peer);
+  return peer;
+}
 
-  // 需要重新协商时（如新增轨道），自动生成并发送 offer。
-  // 重要：offer 的生成必须进入与「处理远端信令」相同的串行队列——
-  // setLocalDescription / setRemoteDescription 并发调用会抛 InvalidStateError，
-  // 导致 offer 被丢弃、双方永远收不到对方描述而卡在黑屏（旧版 bug 根因之一）。
+/** 为 peer 创建/重建 RTCPeerConnection 并绑定全部事件处理器 */
+function setupPeerConnection(peer) {
+  peer.makingOffer = false;
+  peer.ignoreOffer = false;
+  peer.negotiationWanted = false;
+  peer.negotiationScheduled = false;
+  if (peer.negotiationTimer) { clearTimeout(peer.negotiationTimer); peer.negotiationTimer = null; }
+  clearOfferTimeout(peer);
+  peer.negotiationFailures = 0;
+  peer.negotiationTimedOutHinted = false;
+  peer.backoffUntil = 0;
+  peer.lastOfferAt = 0;
+  peer.offerTimestamps = [];
+  peer.pendingOfferSeq = 0;
+  peer.loopHinted = false;
+  peer.initialRemoteOfferReceived = false;
+  peer.remoteCandidates = [];
+  peer.disconnectedAt = 0;
+  peer.channels = [];
+  peer.stream = new MediaStream();
+
+  const pc = new RTCPeerConnection(activeIceConfig);
+  peer.pc = pc;
+
   pc.onnegotiationneeded = () => {
-    peer.makingOffer = true; // 同步置位：远端 offer 到达时据此判断冲突（glare）
-    peer.queue = peer.queue.then(async () => {
-      try {
-        if (pc.signalingState !== 'stable') return; // 远端描述仍在队列中处理，本轮跳过
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        sendSignal(remoteId, { description: pc.localDescription.toJSON() });
-      } catch (err) {
-        console.error('协商失败:', err);
-      } finally {
-        peer.makingOffer = false;
-      }
-    });
+    if (peer.closed || peer.pc !== pc) return;
+    if (!peer.initiator && !peer.initialRemoteOfferReceived) return;
+    scheduleNegotiation(peer);
   };
 
   // ICE 候选通过信令通道转发给对方
   pc.onicecandidate = ({ candidate }) => {
-    if (candidate) sendSignal(remoteId, { candidate: candidate.toJSON() });
+    if (peer.closed || peer.pc !== pc) return;
+    if (candidate) sendSignal(peer.id, { candidate: candidate.toJSON() });
   };
 
   // 收到远端媒体 → 挂到对应画面
   pc.ontrack = ({ track }) => {
-    if (!peer.stream.getTracks().includes(track)) {
-      peer.stream.addTrack(track);
-    }
+    if (peer.closed || peer.pc !== pc) return;
+    if (!peer.stream.getTracks().includes(track)) peer.stream.addTrack(track);
     attachRemoteTile(peer);
   };
 
   pc.onconnectionstatechange = () => {
+    if (peer.closed || peer.pc !== pc) return;
     updateTileStatus(peer);
-    if (pc.connectionState === 'connected') {
-      flushOutboxFor(remoteId); // 第二重兜底：连接就绪即补发（即使错过了通道 onopen 事件）
+    const cs = pc.connectionState;
+    if (cs === 'connected') {
+      peer.everConnected = true;
+      peer.disconnectedAt = 0;
+      peer.dropHinted = false;
+      peer.negotiationFailures = 0;
+      peer.backoffUntil = 0;
+      peer.rebuildWarned = false;
+      flushOutboxFor(peer.id); // 第二重兜底：连接就绪即补发（即使错过了通道 onopen 事件）
       if (state.isScreenSharing && state.screenTrack) {
         // 屏幕分享期间新加入的成员，补发屏幕轨道
         const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
         if (sender) sender.replaceTrack(state.screenTrack).catch(() => { /* 忽略 */ });
       }
-    }
-    if (pc.connectionState === 'failed') {
-      try { pc.restartIce(); } catch { /* 忽略 */ }
+    } else if (cs === 'disconnected') {
+      if (!peer.disconnectedAt) peer.disconnectedAt = Date.now();
+    } else if (cs === 'failed') {
+      if (!peer.disconnectedAt) peer.disconnectedAt = Date.now();
+      requestIceRestart(peer, '连接失败');
     }
   };
 
   pc.oniceconnectionstatechange = () => {
-    if (pc.iceConnectionState === 'failed') {
-      try { pc.restartIce(); } catch { /* 忽略 */ }
-    }
+    if (peer.closed || peer.pc !== pc) return;
+    if (pc.iceConnectionState === 'failed') requestIceRestart(peer, 'ICE 失败');
+  };
+
+  pc.ondatachannel = ({ channel }) => {
+    if (peer.pc === pc) wireChannel(peer, channel);
   };
 
   // 聊天数据通道（P2P 文字消息走这里，不经过服务器）
-  if (initiator) {
+  if (peer.initiator) {
     wireChannel(peer, pc.createDataChannel('chat', { ordered: true }));
   }
-  pc.ondatachannel = ({ channel }) => wireChannel(peer, channel);
+  addLocalTracksToPeer(peer, { createRecvonly: peer.initiator });
+  if (peer.initiator) scheduleNegotiation(peer);
+}
 
-  createRemoteTile(peer);
-  return peer;
+/** ICE 重启：节流，且只在 stable 时调用；后续仍失败由状态轮询再次触发 */
+function requestIceRestart(peer, reason) {
+  if (peer.closed || !peer.pc) return;
+  const pc = peer.pc;
+  if (pc.signalingState !== 'stable') return;
+  const now = Date.now();
+  if (now - peer.lastIceRestartAt < ICE_RESTART_MIN_MS) return;
+  peer.lastIceRestartAt = now;
+  peer.restartCount++;
+  console.warn(`与 ${peer.name} 的 ICE 重启（${reason}，第 ${peer.restartCount} 次）`);
+  try {
+    pc.restartIce();
+    scheduleNegotiation(peer, NEGOTIATION_DEBOUNCE_MS);
+  } catch (err) {
+    console.warn('restartIce 失败:', err);
+  }
 }
 
 /**
- * 信令入口：把该 peer 的所有 SDP/ICE 操作排入串行队列逐一执行。
- * 旧版直接异步处理，双方同时发 offer（glare）时 setLocal/setRemoteDescription
- * 会并发互踢，异常被 catch 后远端描述被静默丢弃 → ICE 永不检查 → 永久黑屏，
- * 刷新重排时序后偶尔又能连上（「刷好几遍才好」的根因之一）。
+ * 重建 RTCPeerConnection 兜底：用于检测到 DataChannel m=application 段在协商中丢失时，
+ * 避免停留在「answer → negotiationneeded → 新 offer → answer」的死循环。
+ * 带频控与延迟，防止快速反复重建。
+ */
+function rebuildPeerConnection(peer, reason) {
+  if (peer.closed || peer.rebuildPending) return;
+  const now = Date.now();
+  peer.rebuildTimes = peer.rebuildTimes.filter((t) => now - t < REBUILD_WINDOW_MS);
+  if (peer.rebuildTimes.length >= MAX_REBUILDS_PER_WINDOW) {
+    if (!peer.rebuildWarned) {
+      peer.rebuildWarned = true;
+      addSystemMessage(`⚠️ 与 ${peer.name} 的 P2P 协商反复失败（${reason}），稍后自动重试`);
+    }
+    if (!peer.rebuildTimer) {
+      peer.rebuildTimer = setTimeout(() => {
+        peer.rebuildTimer = null;
+        if (peer.closed) return;
+        peer.rebuildTimes = [];
+        rebuildPeerConnection(peer, reason);
+      }, OFFER_LOOP_COOLDOWN_MS);
+    }
+    return;
+  }
+  peer.rebuildPending = true;
+  setTimeout(() => {
+    peer.rebuildPending = false;
+    if (peer.closed) return;
+    peer.rebuildTimes.push(Date.now());
+    console.warn(`重建与 ${peer.name} 的 P2P 连接: ${reason}`);
+    const oldPc = peer.pc;
+    peer.pc = null;
+    clearOfferTimeout(peer);
+    if (peer.negotiationTimer) { clearTimeout(peer.negotiationTimer); peer.negotiationTimer = null; }
+    peer.negotiationScheduled = false;
+    for (const ch of peer.channels) { try { ch.close(); } catch { /* 忽略 */ } }
+    peer.channels = [];
+    if (peer.tile) {
+      const video = peer.tile.querySelector('video');
+      if (video) video.srcObject = null;
+    }
+    try { if (oldPc) oldPc.close(); } catch { /* 忽略 */ }
+    setupPeerConnection(peer);
+    updateTileStatus(peer);
+  }, 0);
+}
+
+/**
+ * 信令入口：把该 peer 的所有 SDP/ICE 操作排入串行队列逐一执行，
+ * 与本地 offer 生成共用同一队列，杜绝 setLocal/setRemoteDescription 并发竞态。
  */
 function handleSignal(from, data) {
   const peer = state.peers.get(from);
-  if (!peer || !data) return;
-  peer.queue = peer.queue
-    .then(() => processSignal(peer, data))
-    .catch((err) => console.warn('处理信令失败:', err));
+  if (!peer || !data || peer.closed) return;
+  enqueuePeer(peer, () => processSignal(peer, data));
+}
+
+async function flushRemoteCandidates(peer) {
+  if (peer.closed || !peer.pc || !peer.pc.remoteDescription || !peer.remoteCandidates.length) return;
+  const list = peer.remoteCandidates;
+  peer.remoteCandidates = [];
+  for (const candidate of list) {
+    if (peer.closed || !peer.pc) return;
+    try {
+      await peer.pc.addIceCandidate(candidate);
+    } catch (err) {
+      if (!peer.ignoreOffer) console.warn('补加 ICE 候选失败:', err);
+    }
+  }
 }
 
 async function processSignal(peer, data) {
-  const { pc } = peer;
+  if (peer.closed || !peer.pc) return;
+  const pc = peer.pc;
 
   if (data.description) {
     const desc = data.description;
-    // 双方同时发 offer 时的冲突（glare）处理
-    const offerCollision =
-      desc.type === 'offer' && (peer.makingOffer || pc.signalingState !== 'stable');
-
-    peer.ignoreOffer = !peer.polite && offerCollision;
-    if (peer.ignoreOffer) return; // impolite 一方坚持自己的 offer
-
-    if (offerCollision) {
-      // polite 一方回滚，接受对方的 offer
-      try { await pc.setLocalDescription({ type: 'rollback' }); }
-      catch { /* 现代浏览器 setRemoteDescription 会隐式回滚 */ }
-    }
-
-    await pc.setRemoteDescription(desc);
 
     if (desc.type === 'offer') {
+      // 双方同时发 offer 时的冲突（glare）处理；初始协商已由 initiator 独占 offer，正常不会触发
+      const offerCollision = peer.makingOffer || pc.signalingState !== 'stable';
+      peer.ignoreOffer = !peer.polite && offerCollision;
+      if (peer.ignoreOffer) return; // impolite 一方坚持自己的 offer
+
+      if (offerCollision) {
+        // polite 一方回滚自己的 offer，接受对方的 offer
+        try { await pc.setLocalDescription({ type: 'rollback' }); }
+        catch { /* 现代浏览器 setRemoteDescription 会隐式回滚 */ }
+        clearOfferTimeout(peer);
+        peer.pendingOfferSeq = 0;
+        peer.makingOffer = false;
+      }
+
+      await pc.setRemoteDescription(desc);
+      peer.ignoreOffer = false;
+      const isInitialOffer = !peer.initialRemoteOfferReceived;
+      if (isInitialOffer) {
+        peer.initialRemoteOfferReceived = true;
+        // 老成员在 answer 中把本地音视频回传给新加入者（复用 offer 的 m-line）
+        addLocalTracksToPeer(peer);
+      }
+      await flushRemoteCandidates(peer);
+
       // 显式 createAnswer（不依赖 setLocalDescription() 无参调用的新规范行为，兼容性更好）
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       sendSignal(peer.id, { description: pc.localDescription.toJSON() });
+
+      // 自愈：最坏情况下（例如回滚导致本地数据通道段丢失）远端 offer/本端 answer 都不含
+      // m=application，此时重建连接并重新作为 offerer，避免陷入 offer/answer 死循环。
+      if (peer.initiator && !sdpHasApplication(pc)) {
+        rebuildPeerConnection(peer, 'offer/answer 缺少数据通道段');
+        return;
+      }
+      kickNegotiation(peer);
+      return;
     }
+
+    if (desc.type === 'answer') {
+      if (pc.signalingState !== 'have-local-offer') {
+        console.warn('收到非预期 answer（当前未处于 have-local-offer），已忽略');
+        return;
+      }
+      await pc.setRemoteDescription(desc);
+      peer.ignoreOffer = false;
+      peer.pendingOfferSeq = 0;
+      clearOfferTimeout(peer);
+      peer.negotiationFailures = 0;
+      peer.backoffUntil = 0;
+      await flushRemoteCandidates(peer);
+
+      // 核心修复：Chromium 回滚带 DataChannel 的 offer 后，后续 offer 可能永久丢失
+      // m=application 段。若 answer 里没有 application 段而本端本应有聊天通道，
+      // 不要继续触发新的 offer（那会形成无限循环），而是重建连接重新协商一次。
+      if (peer.initiator && !sdpHasApplication(pc)) {
+        rebuildPeerConnection(peer, 'answer 缺少数据通道段');
+        return;
+      }
+      kickNegotiation(peer);
+      return;
+    }
+
+    // 其他类型（如 rollback/pranswer）：按标准流程应用
+    await pc.setRemoteDescription(desc);
     return;
   }
 
   if (data.candidate) {
+    if (peer.ignoreOffer) return; // 属于被忽略 offer 的候选
+    if (!pc.remoteDescription) {
+      // 远端描述尚未就绪：缓存候选，等 setRemoteDescription 后按序补加，避免直接丢弃
+      peer.remoteCandidates.push(data.candidate);
+      return;
+    }
     try {
       await pc.addIceCandidate(data.candidate);
     } catch (err) {
@@ -514,14 +983,23 @@ async function processSignal(peer, data) {
   }
 }
 
-function removePeer(peerId) {
+function removePeer(peerId, { silent = false } = {}) {
   const peer = state.peers.get(peerId);
   if (!peer) return;
-  try { peer.pc.close(); } catch { /* 忽略 */ }
+  const name = peer.name;
+  peer.closed = true;
+  clearOfferTimeout(peer);
+  if (peer.negotiationTimer) { clearTimeout(peer.negotiationTimer); peer.negotiationTimer = null; }
+  if (peer.rebuildTimer) { clearTimeout(peer.rebuildTimer); peer.rebuildTimer = null; }
+  try { if (peer.pc) peer.pc.close(); } catch { /* 忽略 */ }
+  peer.pc = null;
   if (peer.tile) peer.tile.remove();
   for (const ch of peer.channels) { try { ch.close(); } catch { /* 忽略 */ } }
   typingPeers.delete(peerId);
-  purgeOutbox(peerId);
+  const lost = purgeOutbox(peerId, silent ? null : name);
+  if (lost > 0 && !silent) {
+    addSystemMessage(`⚠️ 有 ${lost} 条发给 ${name} 的消息未送达（对方已离开，P2P 直连已结束）`);
+  }
   state.peers.delete(peerId);
   if (state.spotlightId === peerId) state.spotlightId = null; // 被放大的成员离开 → 恢复自动模式
   renderSpotlight();
@@ -587,8 +1065,12 @@ function sendChatMessage(text) {
  *  聊天消息：还有成员的通道没打开时先暂存，其通道就绪（onopen）后自动补发，
  *  避免刚进房间/新成员刚加入的握手窗口期消息直接丢失并报「未能发送」；
  *  输入状态等瞬时信息：没有打开的通道就直接丢弃（不暂存、不提示）。 */
-let outbox = [];                // 暂存队列：[{ data, pending: Set<peerId> }]，pending = 尚未送达的成员
-let outboxNoticeShown = false;  // 本轮暂存是否已提示过（避免重复刷屏）
+const OUTBOX_MAX = 100;          // 暂存上限
+const OUTBOX_STUCK_MS = 20000;   // 超过该时长仍无法送达则明确提示失败状态
+let outbox = [];                 // 暂存队列：[{ data, pending: Set<peerId>, queuedAt }]，pending = 尚未送达的成员
+let outboxNoticeShown = false;   // 本轮暂存是否已提示过（避免重复刷屏）
+let outboxDropped = 0;           // 因队列满被丢弃的消息数
+let outboxStuckWarned = false;   // 本轮是否已提示「长时间未送达」
 
 function broadcastData(data) {
   const reached = new Set();
@@ -607,8 +1089,15 @@ function broadcastData(data) {
   }
   if (pending.size === 0) return; // 所有成员都已送达
 
-  outbox.push({ data, pending });
-  if (outbox.length > 100) outbox.shift(); // 防异常堆积
+  outbox.push({ data, pending, queuedAt: Date.now() });
+  if (outbox.length > OUTBOX_MAX) {
+    // 队列满：明确告知用户有消息未发送成功，而不是静默丢弃
+    outbox.shift();
+    outboxDropped++;
+    if (outboxDropped === 1 || outboxDropped % 10 === 0) {
+      addSystemMessage(`⚠️ 暂存消息已达上限（${OUTBOX_MAX} 条），已有 ${outboxDropped} 条消息未能发送；请检查与对方的 P2P 连接是否建立`);
+    }
+  }
   ensureOutboxTimer(); // 启动自愈重试（清空后自动停止）
   if (!outboxNoticeShown) {
     outboxNoticeShown = true;
@@ -636,16 +1125,30 @@ function flushOutboxFor(peerId) {
     if (entry.pending.size > 0) remain.push(entry);
   }
   outbox = remain;
-  if (!outbox.length) outboxNoticeShown = false; // 本轮结束，下次排队重新提示
+  if (!outbox.length) { // 本轮结束，下次排队重新提示
+    outboxNoticeShown = false;
+    outboxStuckWarned = false;
+    outboxDropped = 0;
+  }
 }
 
-/** 成员真正离开：把它从暂存消息的待送达名单中移除，名单清空则丢弃该条 */
+/** 成员真正离开：把它从暂存消息的待送达名单中移除，名单清空则丢弃该条。
+ *  返回该成员本来还没收到的消息条数（用于提示未送达）。 */
 function purgeOutbox(peerId) {
+  let lost = 0;
   for (let i = outbox.length - 1; i >= 0; i--) {
-    outbox[i].pending.delete(peerId);
-    if (outbox[i].pending.size === 0) outbox.splice(i, 1);
+    const entry = outbox[i];
+    if (!entry.pending.has(peerId)) continue;
+    entry.pending.delete(peerId);
+    lost++;
+    if (entry.pending.size === 0) outbox.splice(i, 1);
   }
-  if (!outbox.length) outboxNoticeShown = false;
+  if (!outbox.length) {
+    outboxNoticeShown = false;
+    outboxStuckWarned = false;
+    outboxDropped = 0;
+  }
+  return lost;
 }
 
 /** 第三重兜底（自愈）：暂存未清空时每 2 秒对所有未送达成员重试补发，
@@ -666,6 +1169,21 @@ function retryOutbox() {
   const ids = new Set();
   for (const entry of outbox) for (const id of entry.pending) ids.add(id);
   for (const id of ids) flushOutboxFor(id);
+  if (!outbox.length) return;
+
+  // 纯 P2P 失败状态提示：长时间无任何通道可用时明确告诉用户消息还没送达
+  if (!outboxStuckWarned) {
+    const now = Date.now();
+    const oldest = outbox.reduce((min, e) => Math.min(min, e.queuedAt || now), now);
+    if (now - oldest > OUTBOX_STUCK_MS) {
+      outboxStuckWarned = true;
+      const pendingIds = new Set();
+      for (const entry of outbox) for (const id of entry.pending) pendingIds.add(id);
+      const names = [...pendingIds].map((id) => state.peers.get(id)?.name).filter(Boolean);
+      const who = names.length ? `（${names.join('、')}）` : '';
+      addSystemMessage(`⚠️ 有 ${outbox.length} 条消息仍未送达${who}：P2P 数据通道未能建立，消息会继续暂存但对方暂时收不到`);
+    }
+  }
 }
 
 /* ================= 输入状态提示 ================= */
@@ -1064,15 +1582,47 @@ function renderLatency(peer, info) {
 const STALL_HINT_MS = 15000;
 
 async function updateLatencies() {
+  const now = Date.now();
   for (const peer of state.peers.values()) {
-    if (!peer.latencyEl) continue;
-    renderLatency(peer, await readPeerStats(peer.pc));
-    // 连接卡住提示：15 秒仍未连上 → 告知可能原因，每个成员只提示一次
-    const cs = peer.pc.connectionState;
-    if (!peer.stallHinted && cs !== 'connected' && cs !== 'completed' &&
-        Date.now() - peer.createdAt > STALL_HINT_MS) {
+    if (!peer.latencyEl || peer.closed || !peer.pc) continue;
+    const pc = peer.pc;
+    renderLatency(peer, await readPeerStats(pc));
+
+    const cs = pc.connectionState;
+    const ics = pc.iceConnectionState;
+
+    // disconnected 持续超过宽限期才重启 ICE（节流在 requestIceRestart 内）；failed 已在事件里触发
+    if (cs === 'disconnected' || ics === 'disconnected') {
+      if (!peer.disconnectedAt) peer.disconnectedAt = now;
+      else if (now - peer.disconnectedAt > ICE_DISCONNECT_GRACE_MS) requestIceRestart(peer, '连接中断');
+    } else if (cs === 'connected' || cs === 'completed' || ics === 'connected' || ics === 'completed') {
+      peer.disconnectedAt = 0;
+    }
+
+    if (peer.everConnected) {
+      // 曾经连上过、后来断开：提示「连接中断」而不是误报「直连尚未建立」
+      const bad = cs === 'failed' || cs === 'disconnected' || ics === 'failed' || ics === 'disconnected';
+      if (bad && !peer.dropHinted) {
+        peer.dropHinted = true;
+        addSystemMessage(`⚠️ 与 ${peer.name} 的连接中断（${cs}），正在尝试自动恢复；若长时间未恢复可尝试重新进入房间`);
+      }
+      continue;
+    }
+
+    // 首次连接卡住提示：15 秒仍未连上 → 区分信令/协商/ICE 原因，每个成员只提示一次
+    if (!peer.stallHinted && cs !== 'connected' && cs !== 'completed' && now - peer.createdAt > STALL_HINT_MS) {
       peer.stallHinted = true;
-      addSystemMessage(`⚠️ 与 ${peer.name} 的直连尚未建立（${cs}），可能是双方网络/防火墙限制，画面暂不可用；可尝试切换网络（如 Wi-Fi ↔ 流量）后重新进入房间`);
+      let reason;
+      if (state.reconnecting || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        reason = '信令连接已断开，正在自动重连';
+      } else if (peer.negotiationFailures > 0 || pc.signalingState !== 'stable') {
+        reason = 'SDP 媒体协商未能完成（answer/offer 超时或失败）';
+      } else if (cs === 'failed' || ics === 'failed') {
+        reason = 'ICE 连接失败，可能是双方网络/防火墙/NAT 限制';
+      } else {
+        reason = 'ICE 候选连通性检查尚未完成，可能是双方网络/防火墙/NAT 限制';
+      }
+      addSystemMessage(`⚠️ 与 ${peer.name} 的直连尚未建立（${cs}）：${reason}；画面与聊天暂不可用，可尝试切换网络（如 Wi-Fi ↔ 流量）后重新进入房间`);
     }
   }
 }
@@ -1264,7 +1814,7 @@ async function replaceVideoTrack(newTrack) {
       jobs.push(sender.replaceTrack(newTrack).catch((err) => console.warn('replaceTrack 失败:', err)));
     } else {
       // 没有视频发送器（如纯文字模式），新增轨道触发自动协商
-      try { peer.pc.addTrack(newTrack, state.localStream || new MediaStream()); } catch { /* 忽略 */ }
+      addTrackToPeer(peer, newTrack, state.localStream || new MediaStream());
     }
   }
   await Promise.all(jobs);
@@ -1313,7 +1863,7 @@ async function switchMic(deviceId) {
       if (sender) {
         await sender.replaceTrack(newTrack).catch((err) => console.warn('replaceTrack 失败:', err));
       } else {
-        try { peer.pc.addTrack(newTrack, state.localStream || new MediaStream()); } catch { /* 忽略 */ }
+        addTrackToPeer(peer, newTrack, state.localStream || new MediaStream());
       }
     }
     if (oldTrack) {
@@ -1482,10 +2032,10 @@ if (mediaRetryBtn) {
     try {
       const ok = await acquireMedia();
       if (ok) {
-        // 把轨道加入所有已有的 P2P 连接（触发自动重新协商）
+        // 把轨道加入所有已有的 P2P 连接（触发自动重新协商；等待首轮 offer 的 responder 会在 answer 时加入）
         for (const peer of state.peers.values()) {
           for (const track of state.localStream.getTracks()) {
-            try { peer.pc.addTrack(track, state.localStream); } catch { /* 忽略 */ }
+            addTrackToPeer(peer, track, state.localStream);
           }
         }
         if (state.localVideo) state.localVideo.srcObject = state.localStream;
