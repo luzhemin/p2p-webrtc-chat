@@ -47,6 +47,7 @@ const TYPING_SHOW_MS = 2500;  // 输入状态显示时长
 
 const state = {
   ws: null,            // 信令 WebSocket（仅用于建立 P2P 连接，不传聊天内容）
+  clientId: makeId(),  // 本页面会话的稳定标识：自动重连时服务端据此立即替换旧连接
   myId: null,
   myName: '',
   room: '',
@@ -344,7 +345,7 @@ function openSignalingSocket(roomId, name) {
 
     ws.onopen = () => {
       if (ws !== state.ws) return;
-      ws.send(JSON.stringify({ type: 'join', room: roomId, name }));
+      ws.send(JSON.stringify({ type: 'join', room: roomId, name, clientId: state.clientId }));
     };
 
     ws.onmessage = (ev) => {
