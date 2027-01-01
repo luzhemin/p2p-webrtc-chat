@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -91,6 +92,26 @@ function requestHandler(req, res) {
       res.writeHead(404).end('Not Found');
     }
   })();
+}
+
+/** 明文 HTTP 请求：308 永久重定向到 HTTPS（保留路径与查询参数）。
+ *  从 Host 头取出主机名（去掉其携带的端口），统一拼接到 HTTPS 主端口 PORT 上，
+ *  因此 http://<主机>:PORT 会自动升级为 https://<主机>:PORT/原路径。 */
+function redirectToHttps(req, res) {
+  const rawHost = String(req.headers.host || '').trim();
+  // 仅接受 主机名 / IPv4 / [IPv6]（可带 :端口），防止恶意 Host 头注入跳转地址
+  const m = rawHost.match(/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::\d+)?$/);
+  const host = m ? m[1] : 'localhost';
+  const url = String(req.url || '/');
+  const targetPath = url.startsWith('/') ? url : '/';
+  const location = `https://${host}:${PORT}${targetPath}`;
+  res.writeHead(308, {
+    Location: location,
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'no-store',
+    Connection: 'close',
+  });
+  res.end(`Redirecting to ${location}\n`);
 }
 
 /* ---------------- HTTP / HTTPS ---------------- */
@@ -269,15 +290,40 @@ const heartbeatTimer = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeatTimer));
 
 // IPv6 双栈监听：'::' 同时接受 IPv4 与 IPv6 连接（Windows/Linux 均默认双栈）；
-// 环境不支持（IPv6 被禁用/协议栈缺失）时回退 IPv4，且只回退一次防止死循环
+// 环境不支持（IPv6 被禁用/协议栈缺失）时回退 IPv4，且只回退一次防止死循环。
+//
+// HTTPS 模式下在【同一端口】做多路复用：用 net.Server 窥探每条连接的首块数据——
+//   首字节为 TLS 握手记录（0x16 0x03）→ 交给 HTTPS server（含 wss 信令）正常处理；
+//   明文 HTTP → 交给 redirectServer 返回 308，自动升级到 https://同主机:PORT/原路径。
+// 这样 http://<IP>:8887 与 https://<IP>:8887 都能访问，HTTP 自动升级。
+// 关键顺序：先 emit('connection') 交给协议服务器，再 unshift 回推首块数据，最后 resume；
+// 若把 unshift 放在 emit 之前，TLS 引擎会读不到 ClientHello 导致握手失败。
+let listenTarget = server;
+if (scheme === 'https') {
+  const redirectServer = http.createServer(redirectToHttps);
+  listenTarget = net.createServer((socket) => {
+    const timer = setTimeout(() => socket.destroy(), 15_000); // 15 秒内未发送任何数据则断开（防端口扫描挂连接）
+    socket.once('close', () => clearTimeout(timer));
+    socket.once('error', () => { clearTimeout(timer); socket.destroy(); });
+    socket.once('data', (chunk) => {
+      clearTimeout(timer);
+      socket.pause();
+      const isTls = chunk.length >= 2 && chunk[0] === 0x16 && chunk[1] === 0x03; // TLS Handshake 记录
+      (isTls ? server : redirectServer).emit('connection', socket);
+      socket.unshift(chunk); // 把已读取的首块数据放回流中，交给真正的协议服务器
+      socket.resume();
+    });
+  });
+}
+
 let fallbackTried = false;
 let listenHost = HOST; // 实际监听地址（回退 IPv4 后同步更新，日志才准确）
-server.on('error', (err) => {
+listenTarget.on('error', (err) => {
   if (!fallbackTried && HOST === '::' && ['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EINVAL'].includes(err.code)) {
     fallbackTried = true;
     listenHost = '0.0.0.0';
     console.log('⚠️ 当前环境不支持 IPv6 双栈监听（::），回退为 IPv4（0.0.0.0）…');
-    server.listen(PORT, listenHost);
+    listenTarget.listen(PORT, listenHost);
   } else if (err.code === 'EADDRINUSE') {
     console.error(`❌ 端口 ${PORT} 已被占用，请检查或用环境变量 PORT 指定其他端口`);
     process.exit(1);
@@ -287,7 +333,7 @@ server.on('error', (err) => {
   }
 });
 
-server.listen(PORT, listenHost, () => {
+listenTarget.listen(PORT, listenHost, () => {
   const stack = listenHost === '::' ? 'IPv4 + IPv6 双栈' : (listenHost.includes(':') ? `IPv6 (${listenHost})` : `IPv4 (${listenHost})`);
   const hasTurn = buildIceConfig().iceServers.some((s) => {
     const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
@@ -295,6 +341,9 @@ server.listen(PORT, listenHost, () => {
   });
   console.log(`✅ P2P WebRTC 聊天室已启动: ${scheme}://localhost:${PORT} (${scheme.toUpperCase()})`);
   console.log(`   监听 ${stack}，端口 ${PORT}`);
+  if (scheme === 'https') {
+    console.log(`   HTTP 自动升级: http://<本机IP>:${PORT} → 308 → https://<同主机>:${PORT}`);
+  }
   console.log(hasTurn ? '   ICE: STUN + TURN 中继（对称 NAT/移动网络可穿透）' : '   ICE: 仅 STUN（未配置 TURN_URLS，对称 NAT 下可能无法直连）');
   if (listenHost === '::' || listenHost.includes(':')) {
     console.log(`   本机 IPv6 访问: ${scheme}://[::1]:${PORT}`);
