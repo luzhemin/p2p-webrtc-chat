@@ -26,6 +26,7 @@
 - ✅ 响应式布局：PC（1080p ~ 2160p）与移动端（手机/平板），Chrome 为主、兼容 Safari
 - ✅ **紧凑而清晰的 UI**：全局字号提升（按钮/消息/标签 +1px）但通过锁定行高保持头部、聊天栏**高度不变**；视频区去除内边距，画面进一步放大；窄屏手机头部单行自适应（房间徽章 + 计时 + 全部按钮一行放下）
 - ✅ HTTPS（OpenSSL 本地证书）+ 守护进程（崩溃自动重启）
+- ✅ **HTTP 自动升级 HTTPS**：同一端口 8887 同时识别明文 HTTP，访问 `http://<地址>:8887/…` 会 308 自动跳转到 `https://<同主机>:8887/…`（保留路径与查询参数）
 
 ## 快速开始
 
@@ -49,6 +50,8 @@ npm run daemon     # 守护模式启动（崩溃自动重启）；或 npm start 
 ```powershell
 netsh advfirewall firewall add rule name="chat 8887" dir=in action=allow protocol=TCP localport=8887
 ```
+
+> HTTP 明文访问同样由 8887 端口承接（自动 308 跳转到 HTTPS），因此**无需**为 HTTP 额外放行端口。
 
 ### 开机自启动（Windows 任务计划）
 
@@ -91,7 +94,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1 -Re
 
 ```
 chat/
-├── server.js          # 信令服务器（HTTP/HTTPS 双栈，端口 8887）
+├── server.js          # 信令服务器（HTTPS，含 HTTP 自动升级；双栈端口 8887）
 ├── daemon.sh          # 守护脚本（bash 版，Unix / Git Bash）
 ├── scripts/
 │   ├── daemon.ps1     # 守护进程（PowerShell 版，Windows 推荐）
@@ -111,6 +114,7 @@ chat/
 ## 说明
 
 - 默认端口 `8887`（环境变量 `PORT` 修改）；监听 `::` 双栈，IPv4/IPv6 均可访问（环境变量 `HOST` 可改）。
+- **HTTP 自动升级 HTTPS**：启用 HTTPS 时，同一端口 8887 会多路复用明文 HTTP——用 `http://<主机>:8887/…` 访问时服务器返回 308 自动跳转到 `https://<同主机>:8887/…`（保留路径与查询参数），并对 `Host` 头做校验以防开放重定向。`CHAT_INSECURE=1` 调试模式或无证书以纯 HTTP 运行时不启用该跳转。
 - **链接书签**：进入房间后地址含 `#room=xxx&name=yyy`，同时含两者时打开链接自动进入聊天室。
 - **设备记忆**：摄像头/麦克风/扬声器的选择保存在浏览器 localStorage，下次聊天自动使用。
 - 自签名证书 SAN 含 `localhost` / `127.0.0.1` / `::1`；通过局域网 IP 首次访问需在浏览器选择「继续访问」。如需减少警告可追加：`npm run gen-cert -- 192.168.x.x`。
