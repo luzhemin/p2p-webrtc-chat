@@ -7,6 +7,15 @@
 #
 # 证书输出到项目根目录 cert/（key.pem、cert.pem），有效期 10 年。
 # 自签名证书首次访问时浏览器会提示不安全，选择「继续访问」即可。
+#
+# ⚠️ 覆盖保护：cert/key.pem 或 cert/cert.pem 已存在时默认【拒绝】生成，
+#    避免误把外部签发（如 Let's Encrypt / ACME 部署过来的）正式证书冲掉——
+#    那会让 https://<你的域名> 的 TLS 一直失效到下一次续期重新部署为止。
+#    确认要用自签名证书覆盖时加 -Force，覆盖前旧文件会先备份到 cert/backup/<时间戳>/：
+#      .\scripts\gen-cert.ps1 -Force
+#      npm run gen-cert -- -Force
+param([switch]$Force)
+
 $ErrorActionPreference = 'Stop'
 
 $Root = (Split-Path -Parent $PSScriptRoot) -replace '\\', '/'
@@ -36,6 +45,11 @@ if (-not $OpenSSL) {
     exit 1
 }
 
+# 防止 Git 自带的 MSYS openssl 把 "/CN=..."、Windows 路径误转换为 MSYS 路径
+# （在覆盖保护里也要用 openssl 读现有证书信息，所以提前设置）
+$env:MSYS_NO_PATHCONV = '1'
+$env:MSYS2_ARG_CONV_EXCL = '*'
+
 # ---- 组装 SAN（subjectAltName） ----
 $San = 'DNS:localhost,IP:127.0.0.1,IP:::1'
 
@@ -59,9 +73,39 @@ Write-Host ">> SAN: $San"
 $KeyPath = "$CertDir/key.pem"
 $CrtPath = "$CertDir/cert.pem"
 
-# 防止 Git 自带的 MSYS openssl 把 "/CN=..." 参数误转换为 Windows 路径
-$env:MSYS_NO_PATHCONV = '1'
-$env:MSYS2_ARG_CONV_EXCL = '*'
+# ---- 覆盖保护：cert/ 下已有证书时默认拒绝生成 ----
+# 目的：这台机器上的 cert/key.pem、cert/cert.pem 可能是 ACME（Let's Encrypt）
+# 部署过来的正式证书，被自签名证书覆盖后 https://<域名> 的 TLS 会一直失效到
+# 下一次续期重新部署为止。因此「已存在」就不动，除非显式 -Force。
+$existing = @($KeyPath, $CrtPath) | Where-Object { Test-Path -LiteralPath $_ }
+
+if ($existing.Count -gt 0 -and -not $Force) {
+    Write-Host ''
+    Write-Host '❌ cert/ 下已存在证书文件，默认不覆盖：'
+    $existing | ForEach-Object { Write-Host "   $_" }
+    # 尽力读出现有证书信息，帮助判断它是自签名还是外部签发的正式证书
+    if (Test-Path -LiteralPath $CrtPath) {
+        $info = & $OpenSSL x509 -in $CrtPath -noout -subject -issuer -enddate 2>$null
+        if ($info) { $info | ForEach-Object { Write-Host "   $_" } }
+    }
+    Write-Host ''
+    Write-Host '   如果这张证书是 Let''s Encrypt / ACME 等外部渠道签发的，覆盖后'
+    Write-Host '   https://<你的域名> 的 TLS 会失效，直到下一次续期重新部署为止。'
+    Write-Host '   确认要用自签名证书覆盖，请显式加 -Force（旧证书会先备份）：'
+    Write-Host '     npm run gen-cert -- -Force'
+    Write-Host '     .\scripts\gen-cert.ps1 -Force'
+    exit 1
+}
+
+if ($existing.Count -gt 0) {
+    # -Force：先备份再覆盖，保证误操作可回滚（cert/ 整个目录已被 git 忽略）
+    $BackupDir = Join-Path $CertDir ('backup/' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+    foreach ($f in $existing) {
+        Copy-Item -LiteralPath $f -Destination (Join-Path $BackupDir (Split-Path -Leaf $f)) -Force
+    }
+    Write-Host ">> 已备份原有证书到: $BackupDir"
+}
 
 & $OpenSSL req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 `
     -keyout $KeyPath -out $CrtPath `

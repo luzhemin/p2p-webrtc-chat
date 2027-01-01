@@ -140,6 +140,11 @@ chat/
 - **链接书签**：进入房间后地址含 `#room=xxx&name=yyy`，同时含两者时打开链接自动进入聊天室。
 - **设备记忆**：摄像头/麦克风/扬声器的选择保存在浏览器 localStorage，下次聊天自动使用。
 - 自签名证书 SAN 含 `localhost` / `127.0.0.1` / `::1`；通过局域网 IP 首次访问需在浏览器选择「继续访问」。如需减少警告可追加：`npm run gen-cert -- 192.168.x.x`。
+- **gen-cert 覆盖保护**：`cert/key.pem` 或 `cert/cert.pem` 已存在时，`npm run gen-cert`（及 `gen-cert.sh`）**默认拒绝生成**并退出，同时打印现有证书的 subject / issuer / 到期日，方便你判断它是不是外部签发的正式证书。这是为了避免误把 Let's Encrypt / ACME 部署过来的证书冲掉——那会让 `https://<你的域名>` 的 TLS 一直失效到下一次续期重新部署为止。确认要用自签名证书覆盖时显式加参数，覆盖前旧证书会先备份到 `cert/backup/<时间戳>/`：
+  ```powershell
+  npm run gen-cert -- -Force        # 或 .\scripts\gen-cert.ps1 -Force
+  ```
+  bash 版对应 `./scripts/gen-cert.sh --force`。全新环境（cert/ 下没有证书）时行为不变，直接生成。
 - NAT 穿透默认使用公共 STUN 服务器，客户端通过 `GET /ice-config` 获取；若双方都处于对称型 NAT（手机蜂窝网络常见）后可能无法直连，可启动服务时配置 TURN 中继：`TURN_URLS="turn:host:3478"`、`TURN_USER=用户名`、`TURN_CREDENTIAL=密码`（多个地址用逗号分隔；IPv6 地址需加方括号，如 `TURN_URLS="turn:[2001:db8::10]:3478,turn:203.0.113.10:3478"`，建议同时提供 IPv4 与 IPv6 入口以覆盖纯 IPv6 移动网络），服务器会自动把 TURN 下发给客户端。
 - 自动播放：进入房间即尝试带声音播放（点「进入房间」本身就是用户手势，Chrome/Edge/Android 通常直接放行，无需再点一次）；仅当被浏览器策略拦截（如书签链接无手势自动进房）时，客户端才先静音出画面并在页面底部显示「点击开启声音」横幅，点击任意位置即可恢复声音。
 - 浏览器兼容：Chrome/Edge 完整支持（含扬声器选择）；Safari 支持视频/文字/屏幕分享（扬声器选择暂不支持，已自动隐藏）。
