@@ -95,6 +95,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-task.ps1 -Re
 ```
 chat/
 ├── server.js          # 信令服务器（HTTPS，含 HTTP 自动升级；双栈端口 8887）
+├── audit-log.js       # 审计日志模块（按天分文件、保留期清理、行解析）
 ├── daemon.sh          # 守护脚本（bash 版，Unix / Git Bash）
 ├── scripts/
 │   ├── daemon.ps1     # 守护进程（PowerShell 版，Windows 推荐）
@@ -102,6 +103,8 @@ chat/
 │   ├── gen-cert.ps1   # OpenSSL 生成自签名证书（PowerShell）
 │   ├── gen-cert.sh    # OpenSSL 生成自签名证书（bash）
 │   ├── install-task.ps1  # 注册/移除开机自启动任务计划（chat-daemon）
+│   ├── audit-report.mjs  # 审计日志汇总 / 单日明细 / 按房间或 IP 追溯
+│   ├── set-audit-acl.ps1 # 收紧审计日志目录权限（仅当前用户 / SYSTEM / Administrators）
 │   └── test-signaling.mjs  # 信令服务器冒烟测试
 ├── public/
 │   ├── index.html     # 页面（大厅 + 房间）
@@ -109,6 +112,9 @@ chat/
 │   └── style.css      # 响应式样式
 ├── img/               # 网站图标（/img/* 路由此处提供）
 └── cert/              # 本地生成的证书（git 忽略）
+
+../chat-audit/         # 审计日志存放目录（项目同级，刻意放在仓库之外，git 忽略）
+└── audit-YYYY-MM-DD.log
 ```
 
 ## 说明
@@ -139,3 +145,69 @@ chat/
 - 浏览器兼容：Chrome/Edge 完整支持（含扬声器选择）；Safari 支持视频/文字/屏幕分享（扬声器选择暂不支持，已自动隐藏）。
 - 守护脚本：`npm run daemon`（PowerShell，Windows 推荐）；`npm run daemon:node`（跨平台 Node 版）；`npm run daemon:sh`（bash）。
 - 开机自启动：Windows 任务计划 `chat-daemon`（登录后延迟 15 秒），见「快速开始 → 开机自启动」。
+
+## 审计日志与追溯
+
+服务器会把运行状况和信令会话落成**按天分文件的纯文本日志**，用于事后追溯「谁在什么时候进了哪个房间、待了多久、哪些连接被拒过」。
+
+### 存放位置与权限
+
+- 默认目录是**项目根的同级目录** `../chat-audit`（即 `chat/` 旁边），刻意放在仓库之外：公开仓库里不该出现本机路径，日志也不该被 `git clean` / 重新克隆冲掉。该目录不在 Web 根目录下，外部无法通过 HTTP 读到。
+- 日志含房间号、昵称、来源 IP，属于个人数据。用 `npm run audit:acl`（即 `scripts/set-audit-acl.ps1`）把目录权限收紧到**只有当前用户 / SYSTEM / Administrators**，并阻断继承；脚本是幂等的，换机器或改目录后重跑一次即可。
+- 文件按天命名：`audit-YYYY-MM-DD.log`，UTF-8 编码（新建文件带 BOM，方便记事本 / PowerShell 直接打开不乱码）。
+
+### 保留期
+
+默认保留 **200 天**（约 6.6 个月，满足「至少 6 个月」）。服务启动时和之后每 6 小时自动清理过期文件（按文件名日期判断，不依赖 mtime，改系统时间也不会误删）。
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `AUDIT_LOG_DIR` | `../chat-audit` | 日志目录（相对路径按项目根解析） |
+| `AUDIT_LOG_RETENTION_DAYS` | `200` | 保留天数，`0` = 永久保留 |
+| `AUDIT_LOG` | `1` | 设为 `0` 完全关闭审计日志 |
+
+### 记录哪些事件
+
+一行一事件，格式为 `时间戳 事件名 key=value ...`（含空格的值自动加引号）：
+
+```
+2027-01-02 02:22:34.679 START   scheme=https port=8887 listen=:: node=v26.15.1 pid=17508 tz=Asia/Shanghai ice=stun origin=same-host limits=ws=128/ip=8/msg=400@40ps/rooms=64x16 auditDir=<项目同级>/chat-audit retentionDays=200
+2027-01-02 02:22:47.774 JOIN    room=房间A name=小明 ip=192.168.1.5 peer=fb503635 client=- size=2
+2027-01-02 02:22:48.728 LEAVE   room=房间A name=小明 ip=192.168.1.5 peer=fb503635 duration=1s reason=client remain=1
+2027-01-02 02:22:49.041 REJECT  ip=203.0.113.9 status=403 reason=origin
+2027-01-02 02:23:10.113 FLOOD   ip=192.168.1.5 room=房间A peer=fb503635 reason=ws-msg-rate
+2027-01-02 02:30:00.000 STOP    signal=SIGTERM uptime=7m30s rooms=0 clients=0 exitCode=0
+```
+
+| 事件 | 含义 |
+| --- | --- |
+| `START` / `STOP` | 服务启动 / 停止（含协议、端口、监听地址、Node 版本、PID、时区、限流配置、运行时长） |
+| `JOIN` | 加入房间（房间号、昵称、来源 IP、peer 短 id、clientId 短 id、当时房间人数） |
+| `LEAVE` | 离开房间（同上 + **在线时长** `duration` + 离开原因 + 剩余人数） |
+| `REJECT` | 握手被拒（来源 IP、状态码、原因：`origin` 跨站 / `per-ip-conn` 单 IP 连接数 / `global-cap` 全局上限 / `http-rate` 请求限流 / `path` 路径不对 / `room-full` / `room-limit`） |
+| `FLOOD` | 单连接消息频率超限被断开 |
+| `REPLACE` | 同一 `clientId` 重连，旧连接被替换 |
+| `ERROR` | 监听失败、未捕获异常、未处理的 Promise 拒绝 |
+| `RETENTION` | 清理过期日志（删除文件数） |
+
+`LEAVE` 的 `reason` 区分四种来源：`client`（主动点离开 / 发 leave）、`close`（连接断开）、`heartbeat-timeout`（心跳超时被强制断开）、`error`（连接出错）。
+
+### 查看方式
+
+```powershell
+npm run audit                      # 最近 7 天概览（事件数 / 房间数 / 用户数 / 累计在线）
+npm run audit -- --days 30         # 最近 30 天概览
+npm run audit -- 2027-01-02        # 某一天的逐条明细 + 按房间汇总
+npm run audit -- --room 房间A      # 跨所有日志追溯某个房间号
+npm run audit -- --ip 192.168.1.5  # 追溯某个来源 IP
+```
+
+概览输出示例：
+
+```
+日期          事件   JOIN  LEAVE  REJECT  FLOOD  ERROR  房间  用户  累计在线
+------------------------------------------------------------------------------
+2027-01-02      5      2       2       0      0      0     1     2         2s
+```
+
+> 日志是 UTF-8。在 PowerShell 里直接 `Get-Content` 可能因控制台代码页显示乱码，用 `npm run audit`、记事本 / VS Code，或 `Get-Content -Encoding UTF8` 查看即可；文件内容本身始终是正确编码。

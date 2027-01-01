@@ -10,6 +10,10 @@ cert/
 logs/
 *.log
 
+# 审计日志目录（默认在项目同级的 ../chat-audit，仓库之外；
+# 这里兜底：万一有人把 AUDIT_LOG_DIR 指到仓库内，也不会被误提交）
+chat-audit/
+
 # 环境变量
 .env
 .env.*

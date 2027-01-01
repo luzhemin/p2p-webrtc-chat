@@ -7,6 +7,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { createAuditLog, formatDuration } from './audit-log.js';
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 8887;
 // 默认 '::' 双栈监听：同时接受 IPv4 与 IPv6 连接（局域网设备/IPv6 环境均可访问）
@@ -117,6 +118,26 @@ const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
   .split(/[,;\s]+/)
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
+
+/* ---------------- 审计日志（运行状况 + 会话追溯） ----------------
+   按天分文件的纯文本日志，默认保留 200 天（≥ 6 个月），记录服务启停、连接被拒原因、
+   加入/离开房间（含在线时长）、洪泛断开与未捕获异常。详见 audit-log.js。
+
+   默认写到项目【同级】目录 ../chat-audit，刻意放在仓库之外：
+     - 公开仓库里不应出现本机绝对路径，数据也不该被 git clean / 重新克隆冲掉
+     - 该目录不在 Web 根目录下，外部无法通过 HTTP 读到
+   可用 AUDIT_LOG_DIR 改位置、AUDIT_LOG_RETENTION_DAYS 改保留天数（0 = 永久）、
+   AUDIT_LOG=0 完全关闭。日志含房间号与昵称，属于个人数据，目录权限已收紧到当前用户。 */
+const AUDIT_DIR = process.env.AUDIT_LOG_DIR
+  ? path.resolve(process.env.AUDIT_LOG_DIR)
+  : path.resolve(__dirname, '..', 'chat-audit');
+const AUDIT_RETENTION_DAYS = intFromEnv('AUDIT_LOG_RETENTION_DAYS', 200);
+const audit = createAuditLog({
+  dir: AUDIT_DIR,
+  retentionDays: AUDIT_RETENTION_DAYS,
+  enabled: process.env.AUDIT_LOG !== '0',
+});
+const STARTED_AT = Date.now();
 
 /** 令牌桶：capacity 为突发额度，refillPerSec 为每秒回充速率。0 容量表示拒绝一切。 */
 class TokenBucket {
@@ -375,33 +396,33 @@ function originAllowed(req) {
   return originHost === String(req.headers.host || '').trim().toLowerCase();
 }
 
-/** 握手阶段直接以 HTTP 状态码拒绝（不完成 WS 升级） */
-function rejectUpgrade(socket, status) {
-  const reason = STATUS_TEXT[status] || 'Error';
-  const body = Buffer.from(reason, 'utf8');
+/** 握手阶段直接以 HTTP 状态码拒绝（不完成 WS 升级），并记入审计日志 */
+function rejectUpgrade(socket, status, reason, ip) {
+  const text = STATUS_TEXT[status] || 'Error';
+  const body = Buffer.from(text, 'utf8');
   const head =
-    `HTTP/1.1 ${status} ${reason}\r\n` +
+    `HTTP/1.1 ${status} ${text}\r\n` +
     'Connection: close\r\n' +
     'Content-Type: text/plain; charset=utf-8\r\n' +
     `Content-Length: ${body.length}\r\n` +
     '\r\n';
   try { socket.end(Buffer.concat([Buffer.from(head, 'latin1'), body])); } catch { /* 忽略 */ }
   try { socket.destroy(); } catch { /* 忽略 */ }
+  audit.log('REJECT', { ip: ip || '-', status, reason });
 }
 
 server.on('upgrade', (req, socket, head) => {
+  const ip = clientIp(req);
   let urlPath = '';
   try { urlPath = new URL(req.url, 'http://localhost').pathname; } catch { /* 保持空 */ }
-  if (urlPath !== '/ws') { rejectUpgrade(socket, 404); return; }
-
-  const ip = clientIp(req);
-  if (!httpAllowed(ip)) { rejectUpgrade(socket, 429); return; }                       // 握手也计入限流
-  if (!ipCanConnect(ip)) { rejectUpgrade(socket, 429); return; }                       // 单 IP 连接数上限
+  if (urlPath !== '/ws') { rejectUpgrade(socket, 404, 'path', ip); return; }
+  if (!httpAllowed(ip)) { rejectUpgrade(socket, 429, 'http-rate', ip); return; }       // 握手也计入限流
+  if (!ipCanConnect(ip)) { rejectUpgrade(socket, 429, 'per-ip-conn', ip); return; }    // 单 IP 连接数上限
   if (LIMITS.maxWsClients > 0 && wss.clients.size >= LIMITS.maxWsClients) {           // 全局连接数上限
-    rejectUpgrade(socket, 503);
+    rejectUpgrade(socket, 503, 'global-cap', ip);
     return;
   }
-  if (!originAllowed(req)) { rejectUpgrade(socket, 403); return; }                     // Origin 白名单/同源
+  if (!originAllowed(req)) { rejectUpgrade(socket, 403, 'origin', ip); return; }       // Origin 白名单/同源
 
   wss.handleUpgrade(req, socket, head, (ws) => {
     ipAddConnection(ip);
@@ -411,12 +432,14 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws, req) => {
+  const ip = clientIp(req);
   // 单连接消息限流：按字节计价（大消息扣更多令牌），超限直接断开并清理房间。
   // 正常信令（SDP/ICE  trickle）远低于此额度，突发额度足够覆盖多人同时建连。
   ws.msgBucket = new TokenBucket(LIMITS.wsMsgBurst, LIMITS.wsMsgRefillPerSec);
 
-  let me = null; // { peerId, name, roomId, clientId }
+  let me = null; // { peerId, name, roomId, clientId, joinedAt }
   ws._replaced = false; // 同一客户端重连替换旧连接后，旧连接的事件全部忽略
+  ws._dead = false;     // 心跳超时被强制断开（用于在审计日志里区分原因）
 
   // 心跳保活：手机锁屏/切网/NAT 超时后 TCP 可能半开（收不到 FIN），
   // 服务器若不下发 ping 就无法察觉，房间里会残留「僵尸成员」——
@@ -425,12 +448,21 @@ wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
 
-  const leave = () => {
+  /** 离开房间并记录审计日志；reason 区分主动离开 / 连接断开 / 心跳超时 / 异常 */
+  const leave = (reason = 'close') => {
     if (!me) return;
-    const { peerId, roomId, name } = me;
+    const { peerId, roomId, name, joinedAt } = me;
+    const duration = formatDuration(Date.now() - (joinedAt || Date.now()));
     me = null;
     if (ws._replaced) return; // 旧连接已被同会话的新连接替换，peer-left 已在替换时广播
     const room = rooms.get(roomId);
+    audit.log('LEAVE', {
+      room: roomId, name, ip,
+      peer: peerId.slice(0, 8),
+      duration,
+      reason,
+      remain: room ? Math.max(0, room.size - 1) : 0,
+    });
     if (!room) return;
     room.delete(peerId);
     if (room.size === 0) {
@@ -438,7 +470,6 @@ wss.on('connection', (ws, req) => {
     } else {
       broadcast(room, { type: 'peer-left', peerId, name });
     }
-    console.log(`[-] ${name} 离开房间 ${roomId}（剩余 ${room.size} 人）`);
   };
 
   ws.on('message', (raw, isBinary) => {
@@ -451,7 +482,7 @@ wss.on('connection', (ws, req) => {
     if (!ws.msgBucket.take(Math.max(1, Math.ceil(raw.length / 512)))) {
       if (!ws._overloaded) {
         ws._overloaded = true;
-        console.log(`[!] 消息频率超限，断开连接（remote=${clientIp(req)}）`);
+        audit.log('FLOOD', { ip, room: me?.roomId ?? '-', peer: me?.peerId.slice(0, 8) ?? '-', reason: 'ws-msg-rate' });
         try { ws.close(4008, 'Too many messages'); } catch { ws.terminate(); }
       }
       return;
@@ -482,6 +513,7 @@ wss.on('connection', (ws, req) => {
           // 房间数上限：防止脚本枚举房间 ID 无限创建 Map 占满内存
           if (LIMITS.maxRooms > 0 && rooms.size >= LIMITS.maxRooms) {
             sendTo(ws, { type: 'error', message: '服务器房间数已达上限，请稍后再试' });
+            audit.log('REJECT', { ip, status: 4029, reason: 'room-limit', room: roomId });
             try { ws.close(4029, 'Room limit reached'); } catch { /* 忽略 */ }
             return;
           }
@@ -496,19 +528,20 @@ wss.on('connection', (ws, req) => {
             room.delete(oldId);
             broadcast(room, { type: 'peer-left', peerId: oldId, name: old.name });
             try { old.ws.close(4000, 'session replaced'); } catch { /* 忽略 */ }
-            console.log(`[~] ${old.name} 的旧连接已被同会话新连接替换（房间 ${roomId}）`);
+            audit.log('REPLACE', { room: roomId, name: old.name, ip, peer: oldId.slice(0, 8), reason: 'same-clientId' });
           }
         }
 
         // 单房间人数上限（P2P 全网格建连，人数越多每个新成员要发起的连接数线性增长）
         if (LIMITS.maxMembersPerRoom > 0 && room.size >= LIMITS.maxMembersPerRoom) {
           sendTo(ws, { type: 'error', message: `房间人数已达上限（${LIMITS.maxMembersPerRoom} 人）` });
+          audit.log('REJECT', { ip, status: 4029, reason: 'room-full', room: roomId });
           try { ws.close(4029, 'Room is full'); } catch { /* 忽略 */ }
           return;
         }
 
         const peerId = crypto.randomUUID();
-        me = { peerId, name, roomId, clientId };
+        me = { peerId, name, roomId, clientId, joinedAt: Date.now() };
         room.set(peerId, { peerId, name, clientId, ws });
 
         // 告诉新成员房间内已有谁（新成员据此向每人发起 P2P 连接）
@@ -522,7 +555,12 @@ wss.on('connection', (ws, req) => {
         });
         // 通知老成员有新人加入
         broadcast(room, { type: 'peer-joined', peerId, name }, ws);
-        console.log(`[+] ${name} 加入房间 ${roomId}（当前 ${room.size} 人）`);
+        audit.log('JOIN', {
+          room: roomId, name, ip,
+          peer: peerId.slice(0, 8),
+          client: clientId ? clientId.slice(0, 8) : '-',
+          size: room.size,
+        });
         break;
       }
 
@@ -538,7 +576,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'leave':
-        leave();
+        leave('client');
         break;
 
       default:
@@ -546,15 +584,17 @@ wss.on('connection', (ws, req) => {
     }
   });
 
-  ws.on('close', leave);
-  ws.on('error', leave);
+  // close/error 会带上事件参数（关闭码、Error 对象），不能直接当 leave 用，
+  // 否则 reason 会变成数字或 Error 字符串写进日志
+  ws.on('close', () => leave(ws._dead ? 'heartbeat-timeout' : 'close'));
+  ws.on('error', () => leave('error'));
 });
 
 // 心跳定时器：每 25 秒向所有客户端发 ping；上一周期未收到 pong 的连接强制断开
 const HEARTBEAT_MS = 25_000;
 const heartbeatTimer = setInterval(() => {
   for (const ws of wss.clients) {
-    if (ws.isAlive === false) { ws.terminate(); continue; }
+    if (ws.isAlive === false) { ws._dead = true; ws.terminate(); continue; }
     ws.isAlive = false;
     try { ws.ping(); } catch { /* 忽略 */ }
   }
@@ -612,9 +652,11 @@ listenTarget.on('error', (err) => {
     listenTarget.listen(PORT, listenHost);
   } else if (err.code === 'EADDRINUSE') {
     console.error(`❌ 端口 ${PORT} 已被占用，请检查或用环境变量 PORT 指定其他端口`);
+    audit.log('ERROR', { stage: 'listen', code: err.code, message: err.message });
     process.exit(1);
   } else {
     console.error('❌ 监听失败:', err.message);
+    audit.log('ERROR', { stage: 'listen', code: err.code, message: err.message });
     process.exit(1);
   }
 });
@@ -645,4 +687,54 @@ listenTarget.listen(PORT, listenHost, () => {
     console.log(`   本机 IPv6 访问: ${scheme}://[::1]:${PORT}`);
   }
   console.log('   局域网设备访问: ' + scheme + '://<本机IP>:' + PORT + '（自签名证书首次访问选择「继续访问」）');
+
+  // 结构化启动记录：出问题时能一眼确认「当时跑的是哪个版本、什么配置、日志存在哪」
+  audit.log('START', {
+    scheme,
+    port: PORT,
+    listen: listenHost,
+    node: process.version,
+    pid: process.pid,
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone || '-',
+    ice: hasTurn ? 'stun+turn' : 'stun',
+    origin: ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS.join(',') : 'same-host',
+    limits: `ws=${LIMITS.maxWsClients || 'inf'}/ip=${LIMITS.maxConnPerIp || 'inf'}` +
+      `/msg=${LIMITS.wsMsgBurst}@${LIMITS.wsMsgRefillPerSec}ps` +
+      `/rooms=${LIMITS.maxRooms || 'inf'}x${LIMITS.maxMembersPerRoom || 'inf'}`,
+    auditDir: audit.enabled ? AUDIT_DIR : 'off',
+    retentionDays: AUDIT_RETENTION_DAYS || 'forever',
+  });
 });
+
+/* ---------------- 进程退出与异常：保证审计日志收尾 ---------------- */
+
+function shutdown(signal, exitCode = 0) {
+  audit.log('STOP', {
+    signal,
+    uptime: formatDuration(Date.now() - STARTED_AT),
+    rooms: rooms.size,
+    clients: wss.clients.size,
+    exitCode,
+  });
+  audit.close();
+  // 日志是异步流，给一点时间落盘再退出
+  setTimeout(() => process.exit(exitCode), 150).unref?.();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT', 0));
+process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+process.on('SIGHUP', () => shutdown('SIGHUP', 0)); // Windows 下一般不触发，保留兼容
+
+process.on('uncaughtException', (err) => {
+  audit.log('ERROR', { stage: 'uncaughtException', message: err?.message, stack: String(err?.stack || '').split('\n')[1]?.trim() || '-' });
+  console.error('❌ 未捕获异常:', err);
+  shutdown('uncaughtException', 1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  audit.log('ERROR', { stage: 'unhandledRejection', message: String(reason?.message || reason).slice(0, 200) });
+  console.error('❌ 未处理的 Promise 拒绝:', reason);
+});
+
+// 兜底：进程退出前确保日志流结束（正常路径由 shutdown() 处理）
+process.on('exit', () => { try { audit.close(); } catch { /* 忽略 */ } });

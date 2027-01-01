@@ -15,7 +15,9 @@
     "daemon:node": "node scripts/daemon.js",
     "daemon:sh": "bash daemon.sh",
     "gen-cert": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gen-cert.ps1",
-    "gen-cert:sh": "bash scripts/gen-cert.sh"
+    "gen-cert:sh": "bash scripts/gen-cert.sh",
+    "audit": "node scripts/audit-report.mjs",
+    "audit:acl": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/set-audit-acl.ps1"
   },
   "engines": {
     "node": ">=18"
