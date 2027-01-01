@@ -119,23 +119,31 @@ const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
 
-/* ---------------- 审计日志（运行状况 + 会话追溯） ----------------
-   按天分文件的纯文本日志，默认保留 200 天（≥ 6 个月），记录服务启停、连接被拒原因、
-   加入/离开房间（含在线时长）、洪泛断开与未捕获异常。详见 audit-log.js。
+/* ---------------- 审计日志（运行状况 + 会话追溯 + 访问审查） ----------------
+   按天分文件的纯文本日志，默认保留 200 天（≥ 6 个月），记录：
+     - 服务启停、连接被拒原因、加入/离开房间（含在线时长）、洪泛断开、未捕获异常
+     - 每一条 HTTP 请求（时间 / IP / 方法 / 路径 / 状态码 / UA），以及只连不发数据的
+       TCP 连接与 TLS 握手失败——这两类正是公网扫描最主要的痕迹，便于事后审查
+   详见 audit-log.js。
 
    默认写到项目【同级】目录 ../chat-audit，刻意放在仓库之外：
      - 公开仓库里不应出现本机绝对路径，数据也不该被 git clean / 重新克隆冲掉
      - 该目录不在 Web 根目录下，外部无法通过 HTTP 读到
    可用 AUDIT_LOG_DIR 改位置、AUDIT_LOG_RETENTION_DAYS 改保留天数（0 = 永久）、
-   AUDIT_LOG=0 完全关闭。日志含房间号与昵称，属于个人数据，目录权限已收紧到当前用户。 */
+   AUDIT_MAX_FILE_MB 限制单日文件体积（默认 32MB，防被扫描刷爆磁盘）、
+   AUDIT_LOG_CONNS=0 关闭纯连接事件、AUDIT_LOG=0 完全关闭。
+   日志含房间号、昵称、来源 IP 与 UA，属于个人数据，目录权限已收紧到当前用户。 */
 const AUDIT_DIR = process.env.AUDIT_LOG_DIR
   ? path.resolve(process.env.AUDIT_LOG_DIR)
   : path.resolve(__dirname, '..', 'chat-audit');
 const AUDIT_RETENTION_DAYS = intFromEnv('AUDIT_LOG_RETENTION_DAYS', 200);
+const AUDIT_MAX_FILE_MB = intFromEnv('AUDIT_MAX_FILE_MB', 32);
+const AUDIT_LOG_CONNS = process.env.AUDIT_LOG_CONNS !== '0';
 const audit = createAuditLog({
   dir: AUDIT_DIR,
   retentionDays: AUDIT_RETENTION_DAYS,
   enabled: process.env.AUDIT_LOG !== '0',
+  maxFileMB: AUDIT_MAX_FILE_MB,
 });
 const STARTED_AT = Date.now();
 
@@ -157,12 +165,59 @@ class TokenBucket {
   }
 }
 
-/** 客户端 IP（不信任 X-Forwarded-For：本服务直接面向局域网/公网，无反代） */
+/** 客户端 IP（不信任 X-Forwarded-For：本服务直接面向局域网/公网，无反代）。
+ *  既接受 http.IncomingMessage，也接受裸 net.Socket / tls.Socket（记录纯连接事件时用）。 */
 function clientIp(req) {
-  let ip = String(req.socket?.remoteAddress || '').trim();
+  const sock = req?.socket || req;
+  let ip = String(sock?.remoteAddress || '').trim();
   if (ip.startsWith('::ffff:')) ip = ip.slice(7); // IPv4-mapped IPv6 归一为 IPv4
   if (ip === '::1') ip = '127.0.0.1';             // 回环归一，便于统一限额
   return ip || 'unknown';
+}
+
+/** 尽早把对端 IP 记在 socket 上。
+ *  socket 一旦被关闭/销毁，remoteAddress 就可能取不到了（实测 Node 26 上
+ *  「连上就断、没发过数据」的连接在 close 事件里 remoteAddress 为 undefined），
+ *  而 CONN / clientError 恰恰是在那些时刻触发的，所以必须在连接建立时就取好。 */
+function stampIp(socket) {
+  socket._auditIp = clientIp(socket);
+  return socket._auditIp;
+}
+function socketIp(socket) {
+  return socket?._auditIp || clientIp(socket);
+}
+
+/** 请求路径：只取 pathname（丢掉查询串），并截断超长路径。
+ *  不记录查询串是有意为之——本项目的房间号/昵称走 URL hash（不会发给服务器），
+ *  查询串里一旦出现口令或令牌就没有必要落盘。 */
+function requestPath(req) {
+  try {
+    const p = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    return p.length > 200 ? p.slice(0, 200) + '…' : p;
+  } catch {
+    return String(req.url || '').slice(0, 200) || '-';
+  }
+}
+
+/** 清理 UA / Host 之类头部值：去掉控制字符并截断，避免污染日志行 */
+function cleanHeader(v, max = 80) {
+  const s = String(v || '').replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').trim();
+  return s.length > max ? s.slice(0, max) + '…' : (s || '-');
+}
+
+/** 记录一条 HTTP 访问：时间戳由 audit 统一加，这里只给 IP / 方法 / 路径 / 状态 / UA。
+ *  扫描者留下的痕迹大多就是 404/403/405/429 与奇怪路径；正常 200 也一并记，
+ *  这样「谁在什么时候来过」才有完整基线可对照。 */
+function logHttpRequest(req, status) {
+  if (!audit.enabled) return;
+  audit.log('HTTP', {
+    ip: clientIp(req),
+    method: cleanHeader(req.method, 8),
+    path: requestPath(req),
+    status,
+    host: cleanHeader(req.headers.host, 60),
+    ua: cleanHeader(req.headers['user-agent'], 80),
+  });
 }
 
 const ipBuckets = new Map();      // ip -> { bucket, lastSeen }
@@ -238,6 +293,8 @@ function send(req, res, status, headers, body) {
     : (Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
   const out = { ...securityHeaders(req), ...headers };
   if (buf && out['Content-Length'] === undefined) out['Content-Length'] = buf.length;
+  // 所有响应都经过这里，因此访问日志集中记一处即可（含 200/308/403/404/405/429）
+  logHttpRequest(req, status);
   res.writeHead(status, out);
   res.end(buf ?? undefined); // HEAD 请求 Node 会自动只发头不发体
 }
@@ -628,10 +685,23 @@ if (scheme === 'https') {
       return;
     }
     rawConnections++;
-    const timer = setTimeout(() => socket.destroy(), 15_000); // 15 秒内未发送任何数据则断开（防端口扫描挂连接）
-    socket.once('close', () => { clearTimeout(timer); rawConnections--; });
+    // 纯连接事件：只连不发数据就断开，是端口扫描最典型的痕迹（比任何 HTTP 404 都更早出现）。
+    // 用 gotData / connLogged 两个标志保证每条连接最多记一次。
+    // 注意：连接数超限（rawConnections 上限）的拒绝【故意不记】——真被打洪流时
+    // 每条都记等于用日志本身把自己再 DoS 一次，这类事件交给 WS 层的 REJECT 记录即可。
+    const ip = stampIp(socket); // 连接建立时立刻取 IP，别等 close 时再取（那时可能已为空）
+    let gotData = false;
+    let connLogged = false;
+    const logConn = (reason, extra = {}) => {
+      if (connLogged || !AUDIT_LOG_CONNS || !audit.enabled) return;
+      connLogged = true;
+      audit.log('CONN', { ip, reason, ...extra });
+    };
+    const timer = setTimeout(() => { logConn('idle-timeout'); socket.destroy(); }, 15_000); // 15 秒内未发送任何数据则断开（防端口扫描挂连接）
+    socket.once('close', () => { clearTimeout(timer); rawConnections--; if (!gotData) logConn('closed-without-data'); });
     socket.once('error', () => { clearTimeout(timer); socket.destroy(); });
     socket.once('data', (chunk) => {
+      gotData = true;
       clearTimeout(timer);
       socket.pause();
       const isTls = chunk.length >= 2 && chunk[0] === 0x16 && chunk[1] === 0x03; // TLS Handshake 记录
@@ -640,7 +710,28 @@ if (scheme === 'https') {
       socket.resume();
     });
   });
+
+  // TLS 握手失败（扫描器发的畸形 ClientHello、非 TLS 协议探测等）
+  server.on('tlsClientError', (err, tlsSocket) => {
+    if (!AUDIT_LOG_CONNS || !audit.enabled) return;
+    audit.log('CONN', { ip: socketIp(tlsSocket), reason: 'tls-error', detail: cleanHeader(err.code || err.message, 60) });
+  });
+  // 明文 HTTP 侧的畸形请求（解析失败），同样属于探测痕迹
+  redirectServer.on('clientError', onClientError);
+  redirectServer.on('connection', stampIp);
 }
+
+// 协议层解析失败的请求：HTTPS 模式下来自加密后的畸形 HTTP，纯 HTTP 模式下就是明文畸形请求。
+// 显式 destroy 以保持与 Node 默认行为一致（加了监听器后不再自动处理）。
+function onClientError(err, socket) {
+  if (AUDIT_LOG_CONNS && audit.enabled) {
+    audit.log('CONN', { ip: socketIp(socket), reason: 'bad-request', detail: cleanHeader(err.code || err.message, 60) });
+  }
+  try { socket.destroy(); } catch { /* 忽略 */ }
+}
+server.on('clientError', onClientError);
+// 连接建立时就把对端 IP 记下来，供 clientError / tlsClientError 使用
+server.on('connection', stampIp);
 
 let fallbackTried = false;
 let listenHost = HOST; // 实际监听地址（回退 IPv4 后同步更新，日志才准确）

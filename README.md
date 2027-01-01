@@ -153,7 +153,10 @@ chat/
 
 ## 审计日志与追溯
 
-服务器会把运行状况和信令会话落成**按天分文件的纯文本日志**，用于事后追溯「谁在什么时候进了哪个房间、待了多久、哪些连接被拒过」。
+服务器会把运行状况、信令会话和**每一条访问请求**落成按天分文件的纯文本日志，用于事后追溯两类问题：
+
+- 「谁在什么时候进了哪个房间、待了多久、哪些连接被拒过」
+- 「公网上有没有人在扫描/探测这台服务器」——每条 HTTP 请求（时间、IP、方法、路径、状态码、UA）以及只连不发数据的 TCP 连接、TLS 握手失败都会存档，配合 `npm run audit -- --scan` 可以直接看出扫描来源、被探测的路径和扫描器特征
 
 ### 存放位置与权限
 
@@ -169,7 +172,11 @@ chat/
 | --- | --- | --- |
 | `AUDIT_LOG_DIR` | `../chat-audit` | 日志目录（相对路径按项目根解析） |
 | `AUDIT_LOG_RETENTION_DAYS` | `200` | 保留天数，`0` = 永久保留 |
+| `AUDIT_MAX_FILE_MB` | `32` | 单日日志文件体积上限，超限后当日不再落盘（次日自动恢复），防止被扫描刷爆磁盘；`0` = 不限制 |
+| `AUDIT_LOG_CONNS` | `1` | 设为 `0` 关闭纯 TCP 连接事件（`CONN`），只保留 HTTP 访问与会话事件 |
 | `AUDIT_LOG` | `1` | 设为 `0` 完全关闭审计日志 |
+
+> **不记录查询串**：访问日志只记路径（`path=/foo`），刻意丢掉 `?` 后面的查询串。本项目的房间号/昵称走 URL hash（浏览器不会发给服务器），查询串里一旦出现口令或令牌就没有必要落盘。
 
 ### 记录哪些事件
 
@@ -177,6 +184,10 @@ chat/
 
 ```
 2027-01-02 02:22:34.679 START   scheme=https port=8887 listen=:: node=v26.15.1 pid=17508 tz=Asia/Shanghai ice=stun origin=same-host limits=ws=128/ip=8/msg=400@40ps/rooms=64x16 auditDir=<项目同级>/chat-audit retentionDays=200
+2027-01-02 02:49:15.902 HTTP    ip=127.0.0.1 method=GET path=/ status=200 host=localhost:8887 ua="Mozilla/5.0 ..."
+2027-01-02 02:49:15.918 HTTP    ip=203.0.113.9 method=GET path=/.env status=404 host=luzhemin.duckdns.org:8887 ua="sqlmap/1.7#stable"
+2027-01-02 02:49:16.040 CONN    ip=203.0.113.9 reason=closed-without-data
+2027-01-02 02:49:17.119 CONN    ip=203.0.113.9 reason=tls-error detail=ERR_SSL_LENGTH_TOO_SHORT
 2027-01-02 02:22:47.774 JOIN    room=房间A name=小明 ip=192.168.1.5 peer=fb503635 client=- size=2
 2027-01-02 02:22:48.728 LEAVE   room=房间A name=小明 ip=192.168.1.5 peer=fb503635 duration=1s reason=client remain=1
 2027-01-02 02:22:49.041 REJECT  ip=203.0.113.9 status=403 reason=origin
@@ -187,32 +198,61 @@ chat/
 | 事件 | 含义 |
 | --- | --- |
 | `START` / `STOP` | 服务启动 / 停止（含协议、端口、监听地址、Node 版本、PID、时区、限流配置、运行时长） |
+| `HTTP` | **每一条 HTTP 请求**：来源 IP、方法、路径（不含查询串）、状态码、Host、User-Agent（截断到 80 字符）。所有响应都经过统一出口，因此 200 / 308 / 403 / 404 / 405 / 429 全都会记 |
+| `CONN` | **没产生 HTTP 请求的连接**，端口扫描最直接的痕迹。`reason` 取值：`closed-without-data`（连上就断，没发任何数据）、`idle-timeout`（连上挂着 15 秒不发数据）、`tls-error`（TLS 握手失败，如畸形 ClientHello）、`bad-request`（HTTP 解析失败） |
 | `JOIN` | 加入房间（房间号、昵称、来源 IP、peer 短 id、clientId 短 id、当时房间人数） |
 | `LEAVE` | 离开房间（同上 + **在线时长** `duration` + 离开原因 + 剩余人数） |
-| `REJECT` | 握手被拒（来源 IP、状态码、原因：`origin` 跨站 / `per-ip-conn` 单 IP 连接数 / `global-cap` 全局上限 / `http-rate` 请求限流 / `path` 路径不对 / `room-full` / `room-limit`） |
+| `REJECT` | WebSocket 握手被拒（来源 IP、状态码、原因：`origin` 跨站 / `per-ip-conn` 单 IP 连接数 / `global-cap` 全局上限 / `http-rate` 请求限流 / `path` 路径不对 / `room-full` / `room-limit`） |
 | `FLOOD` | 单连接消息频率超限被断开 |
 | `REPLACE` | 同一 `clientId` 重连，旧连接被替换 |
 | `ERROR` | 监听失败、未捕获异常、未处理的 Promise 拒绝 |
 | `RETENTION` | 清理过期日志（删除文件数） |
+
+> 连接数超限（`MAX_RAW_CONNECTIONS`）导致的拒绝**故意不记** `CONN`：真被打连接洪流时每条都记等于用日志本身把自己再 DoS 一次，这类事件交给 WS 层的 `REJECT` 记录就够了。
 
 `LEAVE` 的 `reason` 区分四种来源：`client`（主动点离开 / 发 leave）、`close`（连接断开）、`heartbeat-timeout`（心跳超时被强制断开）、`error`（连接出错）。
 
 ### 查看方式
 
 ```powershell
-npm run audit                      # 最近 7 天概览（事件数 / 房间数 / 用户数 / 累计在线）
+npm run audit                      # 最近 7 天概览（事件数 / 访问数 / 连接数 / 房间数 / 用户数 / 累计在线）
 npm run audit -- --days 30         # 最近 30 天概览
+npm run audit -- --scan            # 扫描 / 探测活动分析（全部日志）
+npm run audit -- --scan 30         # 只看最近 30 天的扫描活动
 npm run audit -- 2027-01-02        # 某一天的逐条明细 + 按房间汇总
 npm run audit -- --room 房间A      # 跨所有日志追溯某个房间号
-npm run audit -- --ip 192.168.1.5  # 追溯某个来源 IP
+npm run audit -- --ip 203.0.113.9  # 追溯某个来源 IP 的全部活动
+npm run audit -- --path /admin     # 追溯某个被请求过的路径
 ```
 
 概览输出示例：
 
 ```
-日期          事件   JOIN  LEAVE  REJECT  FLOOD  ERROR  房间  用户  累计在线
-------------------------------------------------------------------------------
-2027-01-02      5      2       2       0      0      0     1     2         2s
+日期          事件   HTTP  CONN  JOIN  LEAVE  REJECT  FLOOD  ERROR  房间  用户  累计在线
+--------------------------------------------------------------------------------------------
+2027-01-02      7      0      0      3       3       0      0      0     2     3         4s
+```
+
+`--scan` 输出示例（面向「有没有人在扫我」）：
+
+```
+=== HTTP 状态码分布 ===
+  404 (客户端错误)      14
+  200 (成功)      11
+  405 (客户端错误)       6
+=== 异常请求（状态码 >= 400）Top IP，共 22 条 ===
+      22  203.0.113.9
+=== 被探测的路径 Top 20 ===
+       6  /
+       2  /.env
+       2  /phpmyadmin/
+       2  /.git/config
+=== 访问来源 UA Top 15（扫描器 UA 通常一眼可辨）===
+      14  sqlmap/1.7#stable (https://sqlmap.org)
+=== 纯 TCP 连接事件（端口扫描痕迹），共 12 条 ===
+  按原因:  6 bad-request / 4 closed-without-data / 2 tls-error
+=== 来源概览 ===
+  公网 IP 数: 1    内网/本机 IP 数: 1    无来源地址的事件: 8
 ```
 
 > 日志是 UTF-8。在 PowerShell 里直接 `Get-Content` 可能因控制台代码页显示乱码，用 `npm run audit`、记事本 / VS Code，或 `Get-Content -Encoding UTF8` 查看即可；文件内容本身始终是正确编码。

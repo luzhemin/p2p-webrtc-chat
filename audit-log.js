@@ -70,15 +70,21 @@ export function parseLine(line) {
  * @param {string} opts.dir             日志目录
  * @param {number} opts.retentionDays   保留天数，0 表示永久保留
  * @param {boolean} opts.enabled        是否启用
+ * @param {number} opts.maxFileMB       单个日志文件的体积上限（MB），0 = 不限制。
+ *                                      服务器暴露公网时访问日志可能很大，用它兜底防磁盘被写满；
+ *                                      超限后当日不再落盘（仍输出到控制台），次日自动恢复。
  * @param {function} opts.onConsole     镜像到控制台（默认 console.log）
  */
-export function createAuditLog({ dir, retentionDays = 200, enabled = true, onConsole = console.log } = {}) {
+export function createAuditLog({ dir, retentionDays = 200, enabled = true, maxFileMB = 32, onConsole = console.log } = {}) {
   const api = {
     dir,
     enabled: Boolean(enabled && dir),
-    file: null,      // 当前写入的文件名
+    file: null,        // 当前写入的文件名
     stream: null,
-    failed: false,   // 写失败过一次就降级为只输出控制台，避免反复报错刷屏
+    failed: false,     // 写失败过一次就降级为只输出控制台，避免反复报错刷屏
+    maxBytes: maxFileMB > 0 ? maxFileMB * 1024 * 1024 : 0,
+    writtenBytes: 0,   // 当前文件已写入字节数
+    capped: false,     // 当日已达体积上限
   };
 
   if (!api.enabled) return { ...api, log() { }, close() { }, sweep() { } };
@@ -115,6 +121,9 @@ export function createAuditLog({ dir, retentionDays = 200, enabled = true, onCon
     if (!api.stream || api.file !== `audit-${day}.log`) {
       try { api.stream?.end(); } catch { /* 忽略 */ }
       api.stream = null;
+      // 换天：体积计数与「已达上限」标记一起归零，次日重新可写
+      api.writtenBytes = 0;
+      api.capped = false;
       openStream(day);
     }
   }
@@ -127,10 +136,19 @@ export function createAuditLog({ dir, retentionDays = 200, enabled = true, onCon
       .map(([k, v]) => `${k}=${formatValue(v)}`);
     const line = `${ts} ${event.padEnd(7)} ${pairs.join(' ')}`.trimEnd();
     try { onConsole(line); } catch { /* 忽略 */ }
-    if (api.failed) return;
+    if (api.failed || api.capped) return;
     ensureStream();
     if (!api.stream) return;
-    try { api.stream.write(line + '\n'); } catch { /* error 事件里会处理 */ }
+    const bytes = Buffer.byteLength(line, 'utf8') + 1;
+    if (api.maxBytes > 0 && api.writtenBytes + bytes > api.maxBytes) {
+      api.capped = true;
+      console.warn(`[audit] 当日日志已达 ${Math.round(api.maxBytes / 1024 / 1024)}MB 上限，后续事件只输出到控制台（次日自动恢复）`);
+      return;
+    }
+    try {
+      api.stream.write(line + '\n');
+      api.writtenBytes += bytes;
+    } catch { /* error 事件里会处理 */ }
   }
 
   /** 删除超过保留期的日志文件（按文件名日期判断，不依赖 mtime） */
