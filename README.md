@@ -115,6 +115,22 @@ chat/
 
 - 默认端口 `8887`（环境变量 `PORT` 修改）；监听 `::` 双栈，IPv4/IPv6 均可访问（环境变量 `HOST` 可改）。
 - **HTTP 自动升级 HTTPS**：启用 HTTPS 时，同一端口 8887 会多路复用明文 HTTP——用 `http://<主机>:8887/…` 访问时服务器返回 308 自动跳转到 `https://<同主机>:8887/…`（保留路径与查询参数），并对 `Host` 头做校验以防开放重定向。`CHAT_INSECURE=1` 调试模式或无证书以纯 HTTP 运行时不启用该跳转。
+- **安全响应头**：所有响应（含 308 跳转、404/405/429 等错误页）统一附带
+  - `Content-Security-Policy`：`default-src 'self'`、`script-src 'self'`、`style-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`（防点击劫持）等；页面没有内联脚本/样式，因此无需 `'unsafe-inline'`。
+    `connect-src` 会按请求的 `Host` 自动补上同源 `wss://<host>:<port>`——CSP3 虽然规定 `'self'` 可匹配同源 `wss:`，但 WebKit（Safari/iOS）并未实现，只写 `'self'` 会让 iPhone 上的信令连接被直接拦掉。
+  - `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`（老浏览器兜底）、`Referrer-Policy: no-referrer`。
+  - `Permissions-Policy`：只把 `camera` / `microphone` / `display-capture` 放开给本页，其余（地理位置、支付、USB、串口等）一律关闭。
+  - `Strict-Transport-Security`：仅 HTTPS 模式下下发，`HSTS_MAX_AGE` 可改秒数，设 `0` 关闭。
+- **请求方法**：仅允许 `GET` / `HEAD`，其余方法（`TRACE`、`OPTIONS`、`POST`、`PUT`、`DELETE`、`PATCH`…）统一返回 `405` 并带 `Allow: GET, HEAD`。
+- **WebSocket Origin 校验**：浏览器发起跨站 WebSocket 时不受同源策略限制，因此握手阶段要求 `Origin` 与 `Host` 同源，否则直接以 `403` 拒绝——避免任意网页把访客浏览器变成免费信令中继或连接洪泛源。
+  需要固定域名部署时可用 `ALLOWED_ORIGINS="https://chat.example.com,https://192.168.1.10:8887"` 改为显式白名单；**白名单模式下不带 `Origin` 的请求也会被拒绝**（非浏览器客户端如 `scripts/test-signaling.mjs` 需改走浏览器或一并评估）。
+- **限流与容量上限**（防资源耗尽；媒体走 P2P 不经服务器，压力主要在连接数与信令消息量。全部可用环境变量覆盖，设 `0` 表示不限制）：
+  - `MAX_WS_CLIENTS=128` 全局 WebSocket 连接上限（超出握手返回 `503`）
+  - `MAX_CONN_PER_IP=8` 单 IP 并发连接上限（超出返回 `429`）
+  - `HTTP_BURST=120` / `HTTP_REFILL=20` 单 IP HTTP 请求令牌桶（突发额度 / 每秒回充），超出返回 `429`
+  - `WS_MSG_BURST=400` / `WS_MSG_REFILL=40` 单连接信令消息令牌桶，按字节计价（每 512 字节 1 个令牌），超出以 `4008` 断开；单条消息上限仍为 64KB
+  - `MAX_ROOMS=64` / `MAX_MEMBERS_PER_ROOM=16` 房间数与单房间人数上限（P2P 为全网格建连，人数越多每个新成员要发起的连接数线性增长）
+  - `MAX_RAW_CONNECTIONS=512` HTTPS 同端口多路复用层的并发 TCP 连接上限
 - **链接书签**：进入房间后地址含 `#room=xxx&name=yyy`，同时含两者时打开链接自动进入聊天室。
 - **设备记忆**：摄像头/麦克风/扬声器的选择保存在浏览器 localStorage，下次聊天自动使用。
 - 自签名证书 SAN 含 `localhost` / `127.0.0.1` / `::1`；通过局域网 IP 首次访问需在浏览器选择「继续访问」。如需减少警告可追加：`npm run gen-cert -- 192.168.x.x`。

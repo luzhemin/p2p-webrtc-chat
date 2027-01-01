@@ -28,6 +28,159 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+/* ---------------- 安全响应头 ----------------
+   页面本身没有内联脚本/内联样式（app.js、style.css 均为外部文件），
+   因此可以给出相当严格的 CSP；frame-ancestors 'none' 同时防点击劫持。
+
+   connect-src 必须显式带上 wss 源：CSP3 虽然规定 'self' 可匹配同源的
+   wss:，但 WebKit（Safari / iOS）并不这么实现，只写 'self' 会让 iPhone
+   上的信令连接被直接拦掉（WebSocket 构造函数抛 SecurityError）。
+   这里按请求的 Host 头推导出本页实际使用的 ws/wss 源，范围与 'self' 等价。 */
+function buildCsp(req) {
+  // 仅接受 主机名 / IPv4 / [IPv6]（可带 :端口），与 HTTPS 跳转处的校验一致，
+  // 避免把畸形 Host 头拼进 CSP 头里
+  const rawHost = String(req?.headers?.host || '').trim();
+  const m = rawHost.match(/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::\d+)?$/);
+  const wsSource = m ? `${scheme === 'https' ? 'wss' : 'ws'}://${m[0]}` : '';
+  return [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "media-src 'self' blob:",
+    wsSource ? `connect-src 'self' ${wsSource}` : "connect-src 'self'",
+    "font-src 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+// 只放出本页面真正用到的媒体能力，其余一律关闭
+const PERMISSIONS_POLICY =
+  'camera=(self), microphone=(self), display-capture=(self), ' +
+  'geolocation=(), payment=(), usb=(), serial=(), browsing-topics=()';
+
+const STATUS_TEXT = {
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  429: 'Too Many Requests',
+  503: 'Service Unavailable',
+};
+
+/** 所有响应统一附带的安全头；HSTS 仅在 HTTPS 模式下下发（HTTP 下无意义且会被忽略）。
+ *  scheme 在文件后面才确定，但本函数只在请求处理时被调用，届时已初始化。 */
+function securityHeaders(req) {
+  const headers = {
+    'Content-Security-Policy': buildCsp(req),
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY', // 老浏览器兜底（CSP frame-ancestors 覆盖现代浏览器）
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': PERMISSIONS_POLICY,
+  };
+  if (scheme === 'https' && LIMITS.hstsMaxAge > 0) {
+    headers['Strict-Transport-Security'] = `max-age=${LIMITS.hstsMaxAge}; includeSubDomains`;
+  }
+  return headers;
+}
+
+/* ---------------- 限流 / 容量上限（防资源耗尽） ----------------
+   媒体走 P2P 不经服务器，服务器压力主要在连接数与信令消息量，
+   因此这里限制的是「连接数、消息频率、房间/成员数量」这三类可被脚本放大的资源。
+   全部可用环境变量覆盖，设 0 表示不限制。 */
+function intFromEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+const LIMITS = {
+  maxWsClients: intFromEnv('MAX_WS_CLIENTS', 128),              // 全局 WebSocket 连接上限
+  maxConnPerIp: intFromEnv('MAX_CONN_PER_IP', 8),               // 单 IP 并发连接上限（HTTP + WS）
+  maxRooms: intFromEnv('MAX_ROOMS', 64),                        // 房间数上限
+  maxMembersPerRoom: intFromEnv('MAX_MEMBERS_PER_ROOM', 16),    // 单房间人数上限
+  wsMsgBurst: intFromEnv('WS_MSG_BURST', 400),                  // 单连接消息突发额度
+  wsMsgRefillPerSec: intFromEnv('WS_MSG_REFILL', 40),           // 单连接消息每秒回充
+  httpBurst: intFromEnv('HTTP_BURST', 120),                     // 单 IP HTTP 请求突发额度
+  httpRefillPerSec: intFromEnv('HTTP_REFILL', 20),              // 单 IP HTTP 请求每秒回充
+  maxRawConnections: intFromEnv('MAX_RAW_CONNECTIONS', 512),    // 多路复用层并发 TCP 连接上限
+  hstsMaxAge: intFromEnv('HSTS_MAX_AGE', 31536000),             // HSTS max-age（秒），0 = 不下发
+};
+
+// Origin 白名单：留空则沿用「Origin 必须与 Host 一致」的默认策略；
+// 配置后只允许列出的 Origin（形如 https://chat.example.com,https://192.168.1.10:8887），
+// 且此时不再放行「不带 Origin」的请求（便于只允许浏览器访问）。
+const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
+  .split(/[,;\s]+/)
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+/** 令牌桶：capacity 为突发额度，refillPerSec 为每秒回充速率。0 容量表示拒绝一切。 */
+class TokenBucket {
+  constructor(capacity, refillPerSec) {
+    this.capacity = capacity;
+    this.refillPerSec = refillPerSec;
+    this.tokens = capacity;
+    this.last = Date.now();
+  }
+  take(cost = 1) {
+    const now = Date.now();
+    this.tokens = Math.min(this.capacity, this.tokens + ((now - this.last) / 1000) * this.refillPerSec);
+    this.last = now;
+    if (this.tokens < cost) return false;
+    this.tokens -= cost;
+    return true;
+  }
+}
+
+/** 客户端 IP（不信任 X-Forwarded-For：本服务直接面向局域网/公网，无反代） */
+function clientIp(req) {
+  let ip = String(req.socket?.remoteAddress || '').trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7); // IPv4-mapped IPv6 归一为 IPv4
+  if (ip === '::1') ip = '127.0.0.1';             // 回环归一，便于统一限额
+  return ip || 'unknown';
+}
+
+const ipBuckets = new Map();      // ip -> { bucket, lastSeen }
+const ipConnections = new Map();  // ip -> 并发连接数
+const IP_TTL_MS = 5 * 60_000;
+
+/** 单 IP HTTP 请求是否放行（令牌桶） */
+function httpAllowed(ip) {
+  if (LIMITS.httpBurst <= 0) return true;
+  let entry = ipBuckets.get(ip);
+  if (!entry) {
+    // 简单兜底：表过大时先清一遍过期项，避免被大量伪源 IP 撑爆内存
+    if (ipBuckets.size > 20_000) sweepIdle();
+    entry = { bucket: new TokenBucket(LIMITS.httpBurst, LIMITS.httpRefillPerSec), lastSeen: 0 };
+    ipBuckets.set(ip, entry);
+  }
+  entry.lastSeen = Date.now();
+  return entry.bucket.take(1);
+}
+
+function ipCanConnect(ip) {
+  return LIMITS.maxConnPerIp <= 0 || (ipConnections.get(ip) || 0) < LIMITS.maxConnPerIp;
+}
+function ipAddConnection(ip) {
+  ipConnections.set(ip, (ipConnections.get(ip) || 0) + 1);
+}
+function ipRemoveConnection(ip) {
+  const n = (ipConnections.get(ip) || 0) - 1;
+  if (n <= 0) ipConnections.delete(ip);
+  else ipConnections.set(ip, n);
+}
+
+function sweepIdle() {
+  const now = Date.now();
+  for (const [ip, entry] of ipBuckets) {
+    if (now - entry.lastSeen > IP_TTL_MS) ipBuckets.delete(ip);
+  }
+}
+
 /* ---------------- ICE 配置（STUN 默认 + 可选 TURN 中继） ----------------
    手机蜂窝网络多为对称 NAT/CGNAT，仅有 STUN 时 P2P 经常无法建连（表现为黑屏）。
    设置环境变量可启用 TURN 中继兜底：
@@ -55,18 +208,52 @@ function buildIceConfig() {
 
 /* ---------------- 静态文件服务 ---------------- */
 
+/** 统一响应出口：自动附加安全头，并按实际字节数补全 Content-Length
+ *  （手写长度容易算错——'Method Not Allowed' 是 18 字节而不是 17，
+ *   长度不符会让客户端解析器报 HPE_* 错误甚至挂住连接）。 */
+function send(req, res, status, headers, body) {
+  const buf = body === undefined || body === null
+    ? null
+    : (Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
+  const out = { ...securityHeaders(req), ...headers };
+  if (buf && out['Content-Length'] === undefined) out['Content-Length'] = buf.length;
+  res.writeHead(status, out);
+  res.end(buf ?? undefined); // HEAD 请求 Node 会自动只发头不发体
+}
+
 function requestHandler(req, res) {
   (async () => {
     try {
+      // 只允许 GET / HEAD：TRACE、OPTIONS、POST、PUT 等一律 405。
+      // 本服务是纯静态站 + 信令接口，没有任何需要写操作的方法；
+      // 统一拒绝可避免被当作开放中继/探测入口（如 TRACE 回显、OPTIONS 探测）。
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        send(req, res, 405, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          Allow: 'GET, HEAD',
+          Connection: 'close',
+        }, 'Method Not Allowed');
+        return;
+      }
+
+      // 单 IP 请求限流：防脚本高频刷静态资源/接口耗尽带宽与文件描述符
+      if (!httpAllowed(clientIp(req))) {
+        send(req, res, 429, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Retry-After': '1',
+          Connection: 'close',
+        }, 'Too Many Requests');
+        return;
+      }
+
       let urlPath = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
       if (urlPath === '/') urlPath = '/index.html';
       // ICE 配置接口：客户端建连前拉取（含 TURN，若已配置）
       if (urlPath === '/ice-config') {
-        res.writeHead(200, {
+        send(req, res, 200, {
           'Content-Type': MIME['.json'],
           'Cache-Control': 'no-store',
-        });
-        res.end(JSON.stringify(buildIceConfig()));
+        }, JSON.stringify(buildIceConfig()));
         return;
       }
       // /img/* 映射到项目根目录 img/（favicon 等）
@@ -79,17 +266,16 @@ function requestHandler(req, res) {
       // 防目录穿越：必须位于 baseDir 内部（startsWith 会被 public2 这类同前缀兄弟目录绕过）
       const rel = path.relative(baseDir, filePath);
       if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-        res.writeHead(403).end('Forbidden');
+        send(req, res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'Forbidden');
         return;
       }
       const data = await readFile(filePath);
-      res.writeHead(200, {
+      send(req, res, 200, {
         'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
         'Cache-Control': 'no-cache', // 静态资源每次变更后浏览器及时拉取
-      });
-      res.end(data);
+      }, data);
     } catch {
-      res.writeHead(404).end('Not Found');
+      send(req, res, 404, { 'Content-Type': 'text/plain; charset=utf-8' }, 'Not Found');
     }
   })();
 }
@@ -98,6 +284,23 @@ function requestHandler(req, res) {
  *  从 Host 头取出主机名（去掉其携带的端口），统一拼接到 HTTPS 主端口 PORT 上，
  *  因此 http://<主机>:PORT 会自动升级为 https://<主机>:PORT/原路径。 */
 function redirectToHttps(req, res) {
+  // 非 GET/HEAD 的明文请求同样拒绝（与 HTTPS 侧一致）
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    send(req, res, 405, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      Allow: 'GET, HEAD',
+      Connection: 'close',
+    }, 'Method Not Allowed');
+    return;
+  }
+  if (!httpAllowed(clientIp(req))) {
+    send(req, res, 429, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Retry-After': '1',
+      Connection: 'close',
+    }, 'Too Many Requests');
+    return;
+  }
   const rawHost = String(req.headers.host || '').trim();
   // 仅接受 主机名 / IPv4 / [IPv6]（可带 :端口），防止恶意 Host 头注入跳转地址
   const m = rawHost.match(/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::\d+)?$/);
@@ -105,13 +308,13 @@ function redirectToHttps(req, res) {
   const url = String(req.url || '/');
   const targetPath = url.startsWith('/') ? url : '/';
   const location = `https://${host}:${PORT}${targetPath}`;
-  res.writeHead(308, {
+  // 重定向响应也带安全头：HSTS 在此处下发才能真正被浏览器缓存
+  send(req, res, 308, {
     Location: location,
     'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'no-store',
     Connection: 'close',
-  });
-  res.end(`Redirecting to ${location}\n`);
+  }, `Redirecting to ${location}\n`);
 }
 
 /* ---------------- HTTP / HTTPS ---------------- */
@@ -153,20 +356,64 @@ function broadcast(room, msg, exceptWs = null) {
   }
 }
 
-// 信令消息（SDP/ICE）通常只有几 KB，限制单条消息上限避免异常/恶意大包占满内存
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
+// 信令消息（SDP/ICE）通常只有几 KB，限制单条消息上限避免异常/恶意大包占满内存。
+// noServer：握手由下方 upgrade 监听器自行完成，以便在握手【之前】就做
+// Origin 白名单、单 IP 连接数、全局连接数与握手限流，避免为滥用连接付 TLS/WS 握手成本。
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+/** Origin 校验：浏览器跨站 WebSocket 不受同源策略限制，必须自己挡。
+ *  - 配置了 ALLOWED_ORIGINS：只允许白名单内的 Origin，且拒绝不带 Origin 的请求；
+ *  - 未配置：默认要求 Origin 与 Host 一致（同源），并放行不带 Origin 的非浏览器客户端
+ *    （如 scripts/test-signaling.mjs、移动端原生客户端）。 */
+function originAllowed(req) {
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin) return ALLOWED_ORIGINS.length === 0;
+  const normalized = origin.toLowerCase();
+  if (ALLOWED_ORIGINS.length) return ALLOWED_ORIGINS.includes(normalized);
+  let originHost = '';
+  try { originHost = new URL(origin).host.toLowerCase(); } catch { return false; } // 非法/`null` Origin 一律拒绝
+  return originHost === String(req.headers.host || '').trim().toLowerCase();
+}
+
+/** 握手阶段直接以 HTTP 状态码拒绝（不完成 WS 升级） */
+function rejectUpgrade(socket, status) {
+  const reason = STATUS_TEXT[status] || 'Error';
+  const body = Buffer.from(reason, 'utf8');
+  const head =
+    `HTTP/1.1 ${status} ${reason}\r\n` +
+    'Connection: close\r\n' +
+    'Content-Type: text/plain; charset=utf-8\r\n' +
+    `Content-Length: ${body.length}\r\n` +
+    '\r\n';
+  try { socket.end(Buffer.concat([Buffer.from(head, 'latin1'), body])); } catch { /* 忽略 */ }
+  try { socket.destroy(); } catch { /* 忽略 */ }
+}
+
+server.on('upgrade', (req, socket, head) => {
+  let urlPath = '';
+  try { urlPath = new URL(req.url, 'http://localhost').pathname; } catch { /* 保持空 */ }
+  if (urlPath !== '/ws') { rejectUpgrade(socket, 404); return; }
+
+  const ip = clientIp(req);
+  if (!httpAllowed(ip)) { rejectUpgrade(socket, 429); return; }                       // 握手也计入限流
+  if (!ipCanConnect(ip)) { rejectUpgrade(socket, 429); return; }                       // 单 IP 连接数上限
+  if (LIMITS.maxWsClients > 0 && wss.clients.size >= LIMITS.maxWsClients) {           // 全局连接数上限
+    rejectUpgrade(socket, 503);
+    return;
+  }
+  if (!originAllowed(req)) { rejectUpgrade(socket, 403); return; }                     // Origin 白名单/同源
+
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    ipAddConnection(ip);
+    ws.once('close', () => ipRemoveConnection(ip));
+    wss.emit('connection', ws, req);
+  });
+});
 
 wss.on('connection', (ws, req) => {
-  // 浏览器跨站 WebSocket 不受同源策略限制：校验 Origin 与 Host 一致，阻止恶意网页跨站连入信令
-  const origin = req.headers.origin;
-  if (origin) {
-    let originHost = '';
-    try { originHost = new URL(origin).host; } catch { /* 非法 Origin 按不匹配处理 */ }
-    if (originHost !== req.headers.host) {
-      try { ws.close(1008, 'Forbidden origin'); } catch { /* 忽略 */ }
-      return;
-    }
-  }
+  // 单连接消息限流：按字节计价（大消息扣更多令牌），超限直接断开并清理房间。
+  // 正常信令（SDP/ICE  trickle）远低于此额度，突发额度足够覆盖多人同时建连。
+  ws.msgBucket = new TokenBucket(LIMITS.wsMsgBurst, LIMITS.wsMsgRefillPerSec);
 
   let me = null; // { peerId, name, roomId, clientId }
   ws._replaced = false; // 同一客户端重连替换旧连接后，旧连接的事件全部忽略
@@ -197,6 +444,18 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (raw, isBinary) => {
     if (ws._replaced) return;
     if (isBinary) return;
+    // 消息限流：按字节计价（每 512 字节 1 个令牌），超出突发额度即断开，
+    // 防止单个连接用海量信令消息占满服务器 CPU/内存/上行带宽。
+    // close() 是异步的，关闭握手完成前仍会收到排队中的消息，
+    // 因此用标志位保证「断开 + 日志」每个连接只发生一次，避免刷屏。
+    if (!ws.msgBucket.take(Math.max(1, Math.ceil(raw.length / 512)))) {
+      if (!ws._overloaded) {
+        ws._overloaded = true;
+        console.log(`[!] 消息频率超限，断开连接（remote=${clientIp(req)}）`);
+        try { ws.close(4008, 'Too many messages'); } catch { ws.terminate(); }
+      }
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -220,6 +479,12 @@ wss.on('connection', (ws, req) => {
 
         let room = rooms.get(roomId);
         if (!room) {
+          // 房间数上限：防止脚本枚举房间 ID 无限创建 Map 占满内存
+          if (LIMITS.maxRooms > 0 && rooms.size >= LIMITS.maxRooms) {
+            sendTo(ws, { type: 'error', message: '服务器房间数已达上限，请稍后再试' });
+            try { ws.close(4029, 'Room limit reached'); } catch { /* 忽略 */ }
+            return;
+          }
           room = new Map();
           rooms.set(roomId, room);
         }
@@ -233,6 +498,13 @@ wss.on('connection', (ws, req) => {
             try { old.ws.close(4000, 'session replaced'); } catch { /* 忽略 */ }
             console.log(`[~] ${old.name} 的旧连接已被同会话新连接替换（房间 ${roomId}）`);
           }
+        }
+
+        // 单房间人数上限（P2P 全网格建连，人数越多每个新成员要发起的连接数线性增长）
+        if (LIMITS.maxMembersPerRoom > 0 && room.size >= LIMITS.maxMembersPerRoom) {
+          sendTo(ws, { type: 'error', message: `房间人数已达上限（${LIMITS.maxMembersPerRoom} 人）` });
+          try { ws.close(4029, 'Room is full'); } catch { /* 忽略 */ }
+          return;
         }
 
         const peerId = crypto.randomUUID();
@@ -287,7 +559,14 @@ const heartbeatTimer = setInterval(() => {
     try { ws.ping(); } catch { /* 忽略 */ }
   }
 }, HEARTBEAT_MS);
-wss.on('close', () => clearInterval(heartbeatTimer));
+
+// 定期清理长期不活跃的 IP 限流记录，避免 Map 随访问来源增长
+const sweepTimer = setInterval(sweepIdle, 60_000);
+
+wss.on('close', () => {
+  clearInterval(heartbeatTimer);
+  clearInterval(sweepTimer);
+});
 
 // IPv6 双栈监听：'::' 同时接受 IPv4 与 IPv6 连接（Windows/Linux 均默认双栈）；
 // 环境不支持（IPv6 被禁用/协议栈缺失）时回退 IPv4，且只回退一次防止死循环。
@@ -301,9 +580,16 @@ wss.on('close', () => clearInterval(heartbeatTimer));
 let listenTarget = server;
 if (scheme === 'https') {
   const redirectServer = http.createServer(redirectToHttps);
+  let rawConnections = 0; // 多路复用层并发 TCP 连接数
   listenTarget = net.createServer((socket) => {
+    // 连接数上限：超出直接断开，防止连接洪泛耗尽文件描述符/内存
+    if (LIMITS.maxRawConnections > 0 && rawConnections >= LIMITS.maxRawConnections) {
+      socket.destroy();
+      return;
+    }
+    rawConnections++;
     const timer = setTimeout(() => socket.destroy(), 15_000); // 15 秒内未发送任何数据则断开（防端口扫描挂连接）
-    socket.once('close', () => clearTimeout(timer));
+    socket.once('close', () => { clearTimeout(timer); rawConnections--; });
     socket.once('error', () => { clearTimeout(timer); socket.destroy(); });
     socket.once('data', (chunk) => {
       clearTimeout(timer);
@@ -345,6 +631,16 @@ listenTarget.listen(PORT, listenHost, () => {
     console.log(`   HTTP 自动升级: http://<本机IP>:${PORT} → 308 → https://<同主机>:${PORT}`);
   }
   console.log(hasTurn ? '   ICE: STUN + TURN 中继（对称 NAT/移动网络可穿透）' : '   ICE: 仅 STUN（未配置 TURN_URLS，对称 NAT 下可能无法直连）');
+  console.log(
+    `   安全: CSP/nosniff/防框${scheme === 'https' && LIMITS.hstsMaxAge > 0 ? '/HSTS' : ''} | ` +
+    `Origin: ${ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS.join(', ') : '与 Host 同源'}`,
+  );
+  console.log(
+    `   限流: HTTP ${LIMITS.httpBurst}/${LIMITS.httpRefillPerSec}ps | ` +
+    `WS ${LIMITS.wsMsgBurst}/${LIMITS.wsMsgRefillPerSec}ps | ` +
+    `连接 全局${LIMITS.maxWsClients || '∞'}/单IP${LIMITS.maxConnPerIp || '∞'} | ` +
+    `房间 ${LIMITS.maxRooms || '∞'}×${LIMITS.maxMembersPerRoom || '∞'}人`,
+  );
   if (listenHost === '::' || listenHost.includes(':')) {
     console.log(`   本机 IPv6 访问: ${scheme}://[::1]:${PORT}`);
   }
